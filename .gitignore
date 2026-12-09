@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+# Third-party programs ship in the release zip, not in the repo (see README.md -> Building)
+tools/*
+!tools/LibreHardwareMonitor/
+tools/LibreHardwareMonitor/*
+!tools/LibreHardwareMonitor/LibreHardwareMonitor.config

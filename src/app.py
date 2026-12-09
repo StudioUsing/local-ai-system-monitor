@@ -1,0 +1,1522 @@
+"""Local AI / System Monitor - always-on-top GPU, CPU and system stats, FPS, and local-AI tokens/s.
+
+Drag to move. Right-click (or the tray icon) for options. Ctrl+Alt+G hides, Ctrl+Alt+T switches tabs.
+"""
+import collections
+import ctypes
+import ctypes.wintypes
+import json
+import os
+import queue
+import re
+import time
+import types
+import subprocess
+import sys
+import threading
+import tkinter as tk
+import winreg
+
+APP_NAME = "Local AI / System Monitor"
+APP_ID = "LocalAISystemMonitor"
+APP_VERSION = "1.0.0"
+DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
+FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
+BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", BASE_DIR), APP_ID)  # writable per-user folder
+os.makedirs(DATA_DIR, exist_ok=True)
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = APP_ID
+
+
+def startup_command():
+    if FROZEN:
+        return f'"{sys.executable}"'
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pythonw}" "{os.path.abspath(__file__)}"'
+
+
+def helper_command():
+    """(program, arguments) for the admin helper (FPS + CPU temperature)."""
+    data = f'--data "{DATA_DIR}"'  # so an admin running under another account still writes here
+    if FROZEN:
+        return os.path.join(BASE_DIR, f"{APP_ID}Helper.exe"), data
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return pythonw, f'"{os.path.join(BASE_DIR, "helper.py")}" {data}'
+
+
+def helper_running():
+    h = kernel32.OpenMutexW(0x00100000, False, f"Local\\{APP_ID}Helper")  # SYNCHRONIZE
+    if h:
+        kernel32.CloseHandle(h)
+        return True
+    return kernel32.GetLastError() == 5  # exists, owned by the (admin) helper
+
+
+def start_helper():
+    """Start the admin helper if it isn't running (Windows shows one UAC prompt)."""
+    if not helper_running():
+        prog, args = helper_command()
+        if os.path.isfile(prog):
+            ctypes.windll.shell32.ShellExecuteW(None, "runas", prog, args, BASE_DIR, 0)
+
+
+def startup_enabled():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, RUN_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_startup(enabled):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if enabled:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except OSError:
+                pass
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+# Single instance: a second launch just exits.
+_mutex = kernel32.CreateMutexW(None, False, f"Local\\{APP_ID}")
+if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    sys.exit(0)
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", ctypes.wintypes.RECT),
+                ("rcWork", ctypes.wintypes.RECT), ("dwFlags", ctypes.c_ulong)]
+
+
+user32.MonitorFromWindow.restype = ctypes.c_void_p
+user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+
+
+def work_area(hwnd):
+    """Work area (screen minus taskbar) of the monitor the window is on, or None."""
+    mi = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
+    mon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    return mi.rcWork if mon and user32.GetMonitorInfoW(mon, ctypes.byref(mi)) else None
+
+
+MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
+WM_HOTKEY = 0x0312
+HOTKEY_VK = ord("G")      # Ctrl+Alt+G: hide / show
+HOTKEY_TAB_VK = ord("T")  # Ctrl+Alt+T: switch GPU / CPU tab
+GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT = -20, 0x80000, 0x20
+OPACITY_LEVELS = (100, 85, 70, 50, 35)
+DEFAULT_ALPHA = 0.85  # starting opacity (85%)
+
+# Ollama's llama.cpp runner logs, per reply:  "|        eval time =  12830.53 ms /  1641 tokens (...)"
+# and while generating, every ~3 s:           "n_gen =    379, tg = 125.96 t/s, tg_3s = 126.29 t/s"
+EVAL_RE = re.compile(r"\|\s+eval time =\s*([\d.]+) ms /\s*(\d+) tokens")
+LIVE_RE = re.compile(r"tg_3s = ([\d.]+) t/s")
+TPS_HISTORY = 20      # average over the last 20 replies
+TPS_MIN_TOKENS = 20   # ignore tiny replies (warm-ups, one-word answers)
+TPS_BAR_MAX = 200.0   # bar is full at 200 tok/s
+
+HIDDEN_KEY = "#010203"  # colour made fully transparent while hidden
+
+TABS = ("System", "GPU", "CPU", "AI")  # "AI" is shown only when Ollama is installed
+OLLAMA_URL = "http://127.0.0.1:11434"
+PROMPT_RE = re.compile(r"prompt eval time =\s*([\d.]+) ms /\s*(\d+) tokens")
+NCTX_RE = re.compile(r"n_ctx_slot = (\d+)")
+CTX_USED_RE = re.compile(r"stop processing: n_tokens = (\d+)")
+PROMPT_BAR_MAX = 3000.0  # prompt-reading bar is full at 3000 tok/s
+# Total-power estimate: GPU + CPU + everything else (board, RAM, drives, fans, pump), then PSU losses.
+OTHER_WATTS = 50.0
+PSU_EFFICIENCY = 0.90
+PSU_BAR_MAX = 850.0
+PARTIAL_EXTS = {".crdownload", ".part", ".partial", ".opdownload", ".download", ".!qb", ".!ut", ".tmp"}
+VIRTUAL_NIC_RE = re.compile(r"(?i)loopback|isatap|teredo|virtual|vethernet|hyper-v|wan miniport|"
+                            r"bluetooth|vmware|virtualbox|tap-|wintun|wireguard|npcap")
+
+FPS_FILE = os.path.join(DATA_DIR, "fps.json")
+FPS_BAR_MAX = 240.0
+# Programs that draw frames but aren't games (never shown as FPS).
+NON_GAMES = {
+    "dwm.exe", "explorer.exe", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "msedgewebview2.exe", "code.exe", "pythonw.exe", "python.exe", "discord.exe", "steamwebhelper.exe",
+    "steam.exe", "epicgameslauncher.exe", "epicwebhelper.exe", "shellexperiencehost.exe", "searchhost.exe",
+    "startmenuexperiencehost.exe", "applicationframehost.exe", "textinputhost.exe", "widgetboard.exe",
+    "nvidia overlay.exe", "nvidia app.exe", "systemsettings.exe", "windowsterminal.exe", "spotify.exe",
+    "librehardwaremonitor.exe", "phoneexperiencehost.exe", "onscreen control.exe",
+}
+
+CONFIG = os.path.join(DATA_DIR, "config.json")
+
+BG = "#2b2d31"
+CARD = "#36383e"
+FG = "#e6e6e6"
+DIM = "#9a9a9a"
+ACCENT = "#4a9eff"
+WARN = "#f0b232"
+HOT = "#f04747"
+FONT = "Segoe UI"
+EDGE_GAP = 30  # first-run gap from the top-right corner of the screen
+
+QUERY = "name,power.draw,power.limit,utilization.gpu,temperature.gpu,memory.used,memory.total"
+NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
+
+
+def load_config():
+    try:
+        with open(CONFIG, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    try:
+        with open(CONFIG, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    except OSError:
+        pass
+
+
+def cpu_name():
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            name = winreg.QueryValueEx(k, "ProcessorNameString")[0]
+    except OSError:
+        return "CPU"
+    name = re.sub(r"\s+\d+-Core Processor|\(R\)|\(TM\)|CPU @.*|\s+Processor", "", name)
+    return re.sub(r"^(AMD|Intel)\s+", "", name).strip() or "CPU"
+
+
+class _PdhValue(ctypes.Structure):
+    _fields_ = [("CStatus", ctypes.c_ulong), ("doubleValue", ctypes.c_double)]
+
+
+class Pdh:
+    """Minimal Windows performance-counter reader (no admin needed)."""
+    FMT = 0x200 | 0x8000  # PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
+
+    def __init__(self, paths):
+        self.pdh = ctypes.windll.pdh
+        self.query = ctypes.c_void_p()
+        self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query))
+        self.counters = {}
+        for key, path in paths.items():
+            h = ctypes.c_void_p()
+            if self.pdh.PdhAddEnglishCounterW(self.query, path, 0, ctypes.byref(h)) == 0:
+                self.counters[key] = h
+        self.pdh.PdhCollectQueryData(self.query)
+
+    @staticmethod
+    def expand(path):
+        """Expand a wildcard counter path (e.g. Network Interface(*)) into one path per instance."""
+        pdh = ctypes.windll.pdh
+        size = ctypes.c_ulong(0)
+        pdh.PdhExpandWildCardPathW(None, path, None, ctypes.byref(size), 0)
+        if not size.value:
+            return []
+        buf = ctypes.create_unicode_buffer(size.value)
+        if pdh.PdhExpandWildCardPathW(None, path, buf, ctypes.byref(size), 0) != 0:
+            return []
+        return [p for p in ctypes.wstring_at(ctypes.addressof(buf), size.value).split("\0") if p]
+
+    def read(self):
+        self.pdh.PdhCollectQueryData(self.query)
+        out = {}
+        for key, h in self.counters.items():
+            v = _PdhValue()
+            if self.pdh.PdhGetFormattedCounterValue(h, self.FMT, None, ctypes.byref(v)) == 0:
+                out[key] = v.doubleValue
+        return out
+
+
+class _CoreTempShared(ctypes.Structure):
+    """Layout of Core Temp's public shared memory ("CoreTempMappingObject")."""
+    _fields_ = [("uiLoad", ctypes.c_uint * 256), ("uiTjMax", ctypes.c_uint * 128),
+                ("uiCoreCnt", ctypes.c_uint), ("uiCPUCnt", ctypes.c_uint),
+                ("fTemp", ctypes.c_float * 256), ("fVID", ctypes.c_float), ("fCPUSpeed", ctypes.c_float),
+                ("fFSBSpeed", ctypes.c_float), ("fMultiplier", ctypes.c_float), ("sCPUName", ctypes.c_char * 100),
+                ("ucFahrenheit", ctypes.c_ubyte), ("ucDeltaToTjMax", ctypes.c_ubyte)]
+
+
+def coretemp_temp():
+    """Hottest core temperature (°C) from Core Temp, if it is running; else None."""
+    h = kernel32.OpenFileMappingW(0x0004, False, "CoreTempMappingObject")  # FILE_MAP_READ
+    if not h:
+        return None
+    try:
+        kernel32.MapViewOfFile.restype = ctypes.c_void_p
+        view = kernel32.MapViewOfFile(h, 0x0004, 0, 0, ctypes.sizeof(_CoreTempShared))
+        if not view:
+            return None
+        try:
+            d = _CoreTempShared.from_buffer_copy(ctypes.string_at(view, ctypes.sizeof(_CoreTempShared)))
+        finally:
+            kernel32.UnmapViewOfFile(ctypes.c_void_p(view))
+        n = max(1, min(256, d.uiCoreCnt * max(1, d.uiCPUCnt)))
+        temps = []
+        for i in range(n):
+            t = d.fTemp[i]
+            if d.ucDeltaToTjMax:
+                t = d.uiTjMax[i // max(1, d.uiCoreCnt)] - t
+            if d.ucFahrenheit:
+                t = (t - 32) * 5 / 9
+            temps.append(t)
+        return max(temps) if temps else None
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def lhm_temp():
+    """CPU temperature from LibreHardwareMonitor's web server (port 8085), if running; else None."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8085/data.json", timeout=1) as r:
+            tree = json.loads(r.read())
+    except (OSError, ValueError):
+        return None
+    found = []  # (sensor name, °C) under the CPU
+
+    def walk(node, in_cpu):
+        text = node.get("Text", "")
+        in_cpu = in_cpu or bool(re.search(r"ryzen|intel|core i\d|core ultra|xeon|threadripper|epyc", text, re.I))
+        m = re.match(r"\s*([\d.]+)\s*°C", node.get("Value", ""))
+        if in_cpu and m:
+            found.append((text, float(m.group(1))))
+        for child in node.get("Children", []):
+            walk(child, in_cpu)
+
+    walk(tree, False)
+    # The standard "CPU temperature": AMD Tctl/Tdie, else Intel package, else hottest core.
+    for pattern in (r"tctl", r"package", r"core max", r"tdie"):
+        for text, value in found:
+            if re.search(pattern, text, re.I):
+                return value
+    return max((v for _, v in found), default=None)
+
+
+class _MemStatus(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+def ram_usage():
+    """(used bytes, total bytes)."""
+    m = _MemStatus()
+    m.dwLength = ctypes.sizeof(m)
+    if not kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+        return 0, 0
+    return m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys
+
+
+def ram_speed():
+    """Configured RAM speed in MT/s (e.g. 3600), from the hardware info; None if unknown."""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_PhysicalMemory | Measure-Object ConfiguredClockSpeed -Maximum).Maximum"],
+            capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW).stdout.strip()
+        return int(out) if out.isdigit() and int(out) > 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def downloads_dir():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            return os.path.expandvars(winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")[0])
+    except OSError:
+        return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
+def steam_downloading():
+    """True if Steam's main library has something in its 'downloading' folder."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+            steam = winreg.QueryValueEx(k, "SteamPath")[0]
+        folder = os.path.join(steam, "steamapps", "downloading")
+        return any(e.is_dir() for e in os.scandir(folder))
+    except OSError:
+        return False
+
+
+def rate_text(bps):
+    """Bytes/second as a short readable speed."""
+    if bps >= 1e9:
+        return f"{bps / 1e9:.1f} GB/s"
+    if bps >= 1e6:
+        return f"{bps / 1e6:.1f} MB/s"
+    if bps >= 1e3:
+        return f"{bps / 1e3:.0f} KB/s"
+    return f"{bps:.0f} B/s"
+
+
+def ollama_installed():
+    """True if the Ollama program is on this PC (PATH or its default install folder)."""
+    import shutil
+    if shutil.which("ollama"):
+        return True
+    local = os.environ.get("LOCALAPPDATA", "")
+    return bool(local) and os.path.isfile(os.path.join(local, "Programs", "Ollama", "ollama.exe"))
+
+
+def ollama_get(path, timeout=1.5):
+    import urllib.request
+    with urllib.request.urlopen(OLLAMA_URL + path, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def ollama_settings():
+    """The Ollama tuning variables people change most, from the user/system environment (registry)."""
+    import winreg
+    names = ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE",
+             "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_KEEP_ALIVE")
+    found = {}
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):  # user values win
+        try:
+            with winreg.OpenKey(root, key) as k:
+                for n in names:
+                    try:
+                        found[n] = str(winreg.QueryValueEx(k, n)[0]).strip()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return found
+
+
+def settings_text(env):
+    ctx = env.get("OLLAMA_CONTEXT_LENGTH")
+    ctx = f"{int(ctx) // 1024}k" if ctx and ctx.isdigit() and int(ctx) >= 1024 else (ctx or "auto")
+    fa = env.get("OLLAMA_FLASH_ATTENTION")
+    fa = "auto" if fa is None else ("✓" if fa.lower() in ("1", "true", "yes", "on") else "off")
+    return (f"ctx {ctx} · flash {fa} · KV {env.get('OLLAMA_KV_CACHE_TYPE') or 'f16'} · "
+            f"max {env.get('OLLAMA_MAX_LOADED_MODELS') or 'auto'} · keep {env.get('OLLAMA_KEEP_ALIVE') or '5m'}")
+
+
+def unloads_in(expires_at):
+    """'unloads in 28 min' from Ollama's expires_at ('2026-12-09T16:35:32.6798318-05:00')."""
+    import datetime
+    try:
+        txt = re.sub(r"\.\d+", "", expires_at)  # drop fractional seconds (Ollama sends 7 digits)
+        left = (datetime.datetime.fromisoformat(txt) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    except (TypeError, ValueError):
+        return ""
+    if left > 365 * 86400:
+        return "stays loaded"
+    if left <= 0:
+        return "unloading"
+    return f"unloads in {left / 60:.0f} min" if left >= 60 else f"unloads in {left:.0f} s"
+
+
+def short_gb(nbytes):
+    gb = nbytes / 2**30
+    return f"{gb:.1f}" if gb < 100 else f"{gb:.0f}"
+
+
+def level_color(fraction, warn=0.70, hot=0.90):
+    if fraction >= hot:
+        return HOT
+    if fraction >= warn:
+        return WARN
+    return ACCENT
+
+
+class Row:
+    def __init__(self, parent, label):
+        self.frame = tk.Frame(parent, bg=BG)
+        self.frame.pack(fill="x", padx=12, pady=(6, 0))
+        top = tk.Frame(self.frame, bg=BG)
+        top.pack(fill="x")
+        tk.Label(top, text=label, bg=BG, fg=DIM, font=(FONT, 9)).pack(side="left")
+        self.value = tk.Label(top, text="--", bg=BG, fg=FG, font=(FONT, 10, "bold"))
+        self.value.pack(side="right")
+        self.bar = tk.Canvas(self.frame, height=4, bg=CARD, highlightthickness=0, bd=0)
+        self.bar.pack(fill="x", pady=(3, 0))
+        self.fill = self.bar.create_rectangle(0, 0, 0, 4, fill=ACCENT, width=0)
+        self.fill2 = self.bar.create_rectangle(0, 0, 0, 4, fill=DIM, width=0)
+        self.fraction = self.fraction2 = 0.0
+        # Redraw when the bar gets its real width (e.g. switching to a tab that was hidden).
+        self.bar.bind("<Configure>", lambda _e: self._draw(), add="+")
+
+    def set(self, text, fraction, color, fraction2=0.0):
+        """fraction2: optional grey segment drawn right after the coloured one."""
+        self.value.config(text=text)
+        self.fraction = max(0.0, min(1.0, fraction))
+        self.fraction2 = max(0.0, min(1.0 - self.fraction, fraction2))
+        self.bar.itemconfig(self.fill, fill=color)
+        self._draw()
+
+    def _draw(self):
+        w = self.bar.winfo_width()
+        self.bar.coords(self.fill, 0, 0, w * self.fraction, 4)
+        self.bar.coords(self.fill2, w * self.fraction, 0, w * (self.fraction + self.fraction2), 4)
+
+
+class GpuWidget:
+    def __init__(self):
+        self.cfg = load_config()
+        self.root = tk.Tk()
+        self.root.title(APP_NAME)
+        self.root.overrideredirect(True)
+        self.root.configure(bg=BG)
+        self.root.attributes("-topmost", self.cfg.get("topmost", True))
+        self.root.attributes("-alpha", self.cfg.get("alpha", DEFAULT_ALPHA))
+        if "x" in self.cfg and "y" in self.cfg:
+            self.root.geometry(f"+{self.cfg['x']}+{self.cfg['y']}")
+        self.locked = self.cfg.get("locked", True)  # locked = can't be dragged (padlock icon toggles it)
+
+        # Full view: tab bar, then the GPU or CPU page.
+        self.full = tk.Frame(self.root, bg=BG)
+        tk.Frame(self.full, bg=BG, width=230, height=0).pack()  # fixes widget width
+        # Title row: app name, with the padlock and ☰ on the right. Clickable even in click-through mode.
+        self.titlebar = tk.Frame(self.full, bg=BG)
+        self.titlebar.pack(fill="x", padx=12, pady=(6, 0))
+        logo = tk.Canvas(self.titlebar, width=14, height=12, bg=BG, highlightthickness=0, bd=0)
+        for i, h in enumerate((6, 10, 8, 12)):  # the app icon's four bars (same shape as the tray / .exe icon)
+            logo.create_rectangle(i * 3.5, 12 - h, i * 3.5 + 2.5, 12, fill=ACCENT, width=0)
+        logo.pack(side="left", padx=(0, 5))
+        tk.Label(self.titlebar, text=APP_NAME, bg=BG, fg=DIM, font=(FONT, 8, "bold")).pack(side="left")
+        tabbar = tk.Frame(self.full, bg=BG)
+        tabbar.pack(fill="x", padx=12, pady=(4, 0))
+        self.tabbar = tabbar
+        self.passthrough = False  # True while clicks currently pass through the window
+        self.tab_labels = {}
+        for name in TABS:
+            lbl = tk.Label(tabbar, text=name, bg=BG, fg=DIM, font=(FONT, 9, "bold"), padx=6, pady=1,
+                           cursor="hand2")
+            lbl.pack(side="left", padx=(0, 4))
+            self.tab_labels[name] = lbl  # click handler is added after the drag bindings (see below)
+        # Settings button and padlock (top right). Inside the tab bar, so they stay clickable in click-through mode.
+        self.menu_btn = tk.Label(self.titlebar, text="☰", bg=BG, fg=DIM, font=(FONT, 11), padx=6, cursor="hand2")
+        self.menu_btn.pack(side="right")
+        self.lock_btns = [self.make_lock_btn(self.titlebar)]
+        self.lock_btns[0].pack(side="right", padx=(0, 2))
+        # Shortcut hints, pinned to the bottom of the full view (pages pack above it).
+        tk.Label(self.full, text="Ctrl+Alt+T  switch tab   ·   Ctrl+Alt+G  hide", bg=BG, fg=DIM,
+                 font=(FONT, 8)).pack(side="bottom", pady=(0, 6))
+
+        # GPU page
+        self.gpu_page = tk.Frame(self.full, bg=BG)
+        header = tk.Frame(self.gpu_page, bg=BG)
+        header.pack(fill="x", padx=12, pady=(6, 0))
+        self.title = tk.Label(header, text="GPU", bg=BG, fg=FG, font=(FONT, 10, "bold"))
+        self.title.pack(side="left")
+        self.status = tk.Label(header, text="●", bg=BG, fg=DIM, font=(FONT, 8))
+        self.status.pack(side="right")
+        self.power = Row(self.gpu_page, "Power")
+        self.usage = Row(self.gpu_page, "GPU usage")
+        self.temp = Row(self.gpu_page, "Temperature")
+        self.vram = Row(self.gpu_page, "Video memory")
+        self.tps = Row(self.gpu_page, "Tokens/s (Ollama)")
+        self.fps_row = Row(self.gpu_page, "FPS (game in front)")
+        self.fps_row.frame.pack_forget()  # shown only while a game is running in front
+        self.fps_shown = False
+        self.last_game_pid = None
+        self.spacer = tk.Frame(self.gpu_page, bg=BG, height=10)
+        self.spacer.pack()
+
+        # CPU page
+        self.cpu_page = tk.Frame(self.full, bg=BG)
+        cheader = tk.Frame(self.cpu_page, bg=BG)
+        cheader.pack(fill="x", padx=12, pady=(6, 0))
+        tk.Label(cheader, text=cpu_name(), bg=BG, fg=FG, font=(FONT, 10, "bold")).pack(side="left")
+        self.cpu_power = Row(self.cpu_page, "Power")
+        self.cpu_usage = Row(self.cpu_page, "CPU usage")
+        self.cpu_clock = Row(self.cpu_page, "Clock (average)")
+        self.cpu_temp = Row(self.cpu_page, "Temperature")
+        tk.Frame(self.cpu_page, bg=BG, height=10).pack()
+        self.cpu = {}          # filled by cpu_reader thread
+        self.cpu_peak_w = 125.0
+
+        # System page
+        self.sys_page = tk.Frame(self.full, bg=BG)
+        sheader = tk.Frame(self.sys_page, bg=BG)
+        sheader.pack(fill="x", padx=12, pady=(6, 0))
+        tk.Label(sheader, text="System", bg=BG, fg=FG, font=(FONT, 10, "bold")).pack(side="left")
+        self.sys_power = Row(self.sys_page, "Total power (estimate, at wall)")
+        self.sys_ram = Row(self.sys_page, "RAM")
+        self.sys_net = Row(self.sys_page, "Network")
+        self.sys_disk = Row(self.sys_page, "Disk read / write")
+        self.sys_dl = Row(self.sys_page, "Downloads")
+        tk.Frame(self.sys_page, bg=BG, height=10).pack()
+        self.sys = {}          # filled by system_reader thread
+        self.gpu_watts = None  # latest GPU draw, for the total-power estimate
+        self.net_peak = 1e6    # bar scale (bytes/s), grows with the fastest speed seen
+        self.disk_peak = 50e6
+
+        # Local AI page (Ollama): loaded models, speeds, context, VRAM split, settings.
+        self.ai_page = tk.Frame(self.full, bg=BG)
+        aheader = tk.Frame(self.ai_page, bg=BG)
+        aheader.pack(fill="x", padx=12, pady=(6, 0))
+        self.ai_title = tk.Label(aheader, text="Ollama", bg=BG, fg=FG, font=(FONT, 10, "bold"))
+        self.ai_title.pack(side="left")
+        self.ai_status = tk.Label(aheader, text="●", bg=BG, fg=DIM, font=(FONT, 8))
+        self.ai_status.pack(side="right")
+        self.ai_models_box = tk.Frame(self.ai_page, bg=BG)
+        self.ai_models_box.pack(fill="x")
+        self.ai_none = tk.Label(self.ai_models_box, text="No models loaded", bg=BG, fg=DIM, font=(FONT, 9))
+        self.ai_none.pack(anchor="w", padx=12, pady=(6, 0))
+        self.ai_model_rows = {}   # model name -> widgets
+        self.ai_close_btns = []   # ✕ buttons; clickable even in click-through mode
+        self.ai_gen = Row(self.ai_page, "Generating (tok/s)")
+        self.ai_prompt_row = Row(self.ai_page, "Reading prompt (last reply)")
+        self.ai_ctx_row = Row(self.ai_page, "Context used (last reply)")
+        self.ai_vram = Row(self.ai_page, "VRAM  AI · other")
+        self.ai_settings = tk.Label(self.ai_page, text="", bg=BG, fg=DIM, font=(FONT, 8), anchor="w")
+        self.ai_settings.pack(fill="x", padx=12, pady=(8, 0))
+        tk.Frame(self.ai_page, bg=BG, height=10).pack()
+        self.ai_ps = None          # /api/ps models list; None = Ollama not running
+        self.ai_version = ""
+        self.ai_env = {}
+        self.ai_prompt = None      # (tokens, ms) of the last reply's prompt
+        self.ai_ctx = None         # (tokens used, context size) of the last reply
+        self.ai_nctx = None
+
+        self.pages = {"System": self.sys_page, "GPU": self.gpu_page, "CPU": self.cpu_page, "AI": self.ai_page}
+        self.tps_shown = True
+        self.tps_hist = collections.deque(maxlen=TPS_HISTORY)  # (tokens, ms) of finished replies
+        self.tps_live = None  # (tok/s, monotonic time) while a reply is being written
+        self.ollama_checked = 0.0
+        self.has_ollama = ollama_installed()
+        self.show_tps_row(self.has_ollama)
+        self.ai_tab_shown = True
+        self.show_ai_tab(self.has_ollama)
+        self.tab = self.cfg.get("tab", TABS[0])
+        if self.tab not in self.visible_tabs():
+            self.tab = TABS[0]
+        self.set_tab(self.tab, save=False)
+
+        # Compact view: one line.
+        self.compact_view = tk.Frame(self.root, bg=BG)
+        self.compact_label = tk.Label(self.compact_view, text="GPU --", bg=BG, fg=FG,
+                                      font=(FONT, 10, "bold"), padx=10, pady=5)
+        self.compact_label.pack(side="left")
+        # Padlock + settings button for compact mode; they stay clickable in click-through mode, like the tabs.
+        self.compact_ctrl = tk.Frame(self.compact_view, bg=BG)
+        self.compact_ctrl.pack(side="left")
+        self.lock_btns.append(self.make_lock_btn(self.compact_ctrl))
+        self.lock_btns[1].pack(side="left")
+        self.compact_btn = tk.Label(self.compact_ctrl, text="☰", bg=BG, fg=DIM, font=(FONT, 11),
+                                    padx=6, cursor="hand2")
+        self.compact_btn.pack(side="left")
+
+        # Hidden view: everything see-through except one line of outlined text (readable on any background).
+        import tkinter.font as tkfont
+        hint, hfont = "Ctrl+Alt+G  show monitor", tkfont.Font(family=FONT, size=9, weight="bold")
+        w, h = hfont.measure(hint) + 8, hfont.metrics("linespace") + 6
+        self.hidden_label = tk.Canvas(self.root, width=w, height=h, bg=HIDDEN_KEY, highlightthickness=0, bd=0)
+        cx, cy = w // 2, h // 2
+        for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1),
+                       (-2, 0), (2, 0), (0, -2), (0, 2)):
+            self.hidden_label.create_text(cx + dx, cy + dy, text=hint, font=hfont, fill="#000000")
+        self.hidden_label.create_text(cx, cy, text=hint, font=hfont, fill="#f0f0f0")
+
+        self.topmost = self.cfg.get("topmost", True)
+        self.startup = startup_enabled()
+        self.compact = self.cfg.get("compact", False)
+        # On by default; the tab bar stays clickable (and right-clickable for the menu), so it can't get "lost".
+        self.clickthrough = self.cfg.get("clickthrough", True)
+        self.admin_features = self.cfg.get("admin_features", True)
+        if self.admin_features:
+            start_helper()
+        (self.compact_view if self.compact else self.full).pack()
+        self.menu = tk.Menu(self.root, tearoff=0)
+
+        for w in self.all_widgets(self.root):
+            w.bind("<ButtonPress-1>", self.start_drag)
+            w.bind("<B1-Motion>", self.drag)
+            w.bind("<ButtonRelease-1>", self.end_drag)
+            w.bind("<Button-3>", self.show_menu)
+        # Tabs: added with add="+" so they run alongside the drag handler instead of being replaced by it.
+        for name, lbl in self.tab_labels.items():
+            lbl.bind("<ButtonPress-1>", lambda _e, n=name: self.set_tab(n), add="+")
+        self.menu_btn.bind("<ButtonRelease-1>", self.open_menu_from_button, add="+")
+        self.menu_btn.bind("<Enter>", lambda _e: self.menu_btn.config(fg=FG, bg=CARD))
+        self.menu_btn.bind("<Leave>", lambda _e: self.menu_btn.config(fg=DIM, bg=BG))
+        self.compact_btn.bind("<ButtonRelease-1>", self.open_menu_from_button, add="+")
+        self.compact_btn.bind("<Enter>", lambda _e: self.compact_btn.config(fg=FG, bg=CARD))
+        self.compact_btn.bind("<Leave>", lambda _e: self.compact_btn.config(fg=DIM, bg=BG))
+        for lb in self.lock_btns:
+            lb.bind("<ButtonRelease-1>", lambda _e: self.toggle_lock(), add="+")
+            lb.bind("<Enter>", lambda _e, c=lb: c.config(bg=CARD), add="+")
+            lb.bind("<Leave>", lambda _e, c=lb: c.config(bg=BG), add="+")
+        self.draw_locks()
+        if "x" not in self.cfg or "y" not in self.cfg:  # first run: top-right corner of the main screen
+            self.root.update_idletasks()
+            self.root.geometry(f"+{self.root.winfo_screenwidth() - self.root.winfo_reqwidth() - EDGE_GAP}+{EDGE_GAP}")
+            self._last_w = self.root.winfo_reqwidth()
+        else:  # saved spot may be on a monitor that's gone: pull it back before the first paint
+            self.root.update_idletasks()
+            self.keep_on_screen()
+
+        self.latest = None
+        self.error = None
+        self.proc = None
+        self.actions = queue.Queue()  # work handed to the Tk thread by other threads
+        self.visible = True
+        self.tray = self.make_tray()
+        threading.Thread(target=self.reader, daemon=True).start()
+        threading.Thread(target=self.hotkey_listener, daemon=True).start()
+        threading.Thread(target=self.ollama_log_reader, daemon=True).start()
+        threading.Thread(target=self.ollama_api_reader, daemon=True).start()
+        threading.Thread(target=self.cpu_reader, daemon=True).start()
+        threading.Thread(target=self.system_reader, daemon=True).start()
+        self.root.after(300, self.refresh)
+        self.root.after(100, self.poll_actions)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+
+    # --- menus (right-click and tray share the same items) --------------
+    @staticmethod
+    def box(on):
+        return "☑" if on else "☐"
+
+    def show_menu(self, e):
+        m = self.menu
+        m.delete(0, "end")
+        m.add_command(label=f"{self.box(self.topmost)}  Always on top", command=self.toggle_topmost)
+        m.add_command(label=f"{self.box(self.startup)}  Run at startup", command=self.toggle_startup)
+        m.add_command(label=f"{self.box(self.compact)}  Compact mode", command=self.toggle_compact)
+        m.add_command(label=f"{self.box(self.clickthrough)}  Click-through (tabs stay clickable)",
+                      command=self.toggle_clickthrough)
+        sub = tk.Menu(m, tearoff=0)
+        for pct in OPACITY_LEVELS:
+            mark = "●" if self.opacity_pct() == pct else "   "
+            sub.add_command(label=f"{mark}  {pct}%", command=lambda p=pct: self.set_opacity(p))
+        m.add_cascade(label="      Opacity", menu=sub)
+        if ollama_installed():
+            m.add_command(label="      Clear VRAM (unload Ollama models)", command=self.clear_vram)
+        m.add_command(label=f"{self.box(self.admin_features)}  FPS & CPU temperature (asks for admin)",
+                      command=self.toggle_admin_features)
+        m.add_separator()
+        if DONATE_URL:
+            m.add_command(label="      ♥ Support this app", command=lambda: os.startfile(DONATE_URL))
+        m.add_command(label=f"      About / licenses  (v{APP_VERSION})", command=self.show_about)
+        m.add_separator()
+        m.add_command(label="      Close", command=self.close)
+        m.tk_popup(e.x_root, e.y_root)
+
+    def open_menu_from_button(self, e=None):
+        """Open the settings menu just below whichever ☰ button was clicked."""
+        b = self.compact_btn if self.compact else self.menu_btn
+        pos = types.SimpleNamespace(x_root=b.winfo_rootx(), y_root=b.winfo_rooty() + b.winfo_height())
+        self.show_menu(pos)
+
+    def make_tray(self):
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except ImportError:
+            return None
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((2, 2, 62, 62), radius=12, fill=BG)
+        for i, h in enumerate((22, 36, 28, 46)):
+            x = 10 + i * 12
+            d.rectangle((x, 54 - h, x + 8, 54), fill=ACCENT)
+        do = self.actions.put
+        item = pystray.MenuItem
+        menu = pystray.Menu(
+            item("Show / Hide  (Ctrl+Alt+G)", lambda: do(self.toggle_visible), default=True),
+            item("Switch tab  (Ctrl+Alt+T)", lambda: do(self.next_tab)),
+            item(lambda _i: f"{self.box(self.topmost)}  Always on top", lambda: do(self.toggle_topmost)),
+            item(lambda _i: f"{self.box(self.startup)}  Run at startup", lambda: do(self.toggle_startup)),
+            item(lambda _i: f"{self.box(self.compact)}  Compact mode", lambda: do(self.toggle_compact)),
+            item(lambda _i: f"{self.box(self.clickthrough)}  Click-through", lambda: do(self.toggle_clickthrough)),
+            item("Opacity", pystray.Menu(*[
+                item(lambda _i, p=pct: f"{'●' if self.opacity_pct() == p else '   '}  {p}%",
+                     self.opacity_action(pct))
+                for pct in OPACITY_LEVELS])),
+            item("Clear VRAM (unload Ollama models)", lambda: self.clear_vram(),
+                 visible=lambda _i: ollama_installed()),
+            item(lambda _i: f"{self.box(self.admin_features)}  FPS & CPU temperature (asks for admin)",
+                 lambda: do(self.toggle_admin_features)),
+            pystray.Menu.SEPARATOR,
+            item("♥ Support this app", lambda: os.startfile(DONATE_URL), visible=lambda _i: bool(DONATE_URL)),
+            item(f"About / licenses  (v{APP_VERSION})", lambda: do(self.show_about)),
+            pystray.Menu.SEPARATOR,
+            item("Close", lambda: do(self.close)),
+        )
+        icon = pystray.Icon(APP_ID, img, APP_NAME, menu)
+        icon.run_detached()
+        return icon
+
+    def all_widgets(self, w):
+        yield w
+        for child in w.winfo_children():
+            yield from self.all_widgets(child)
+
+    # --- data -----------------------------------------------------------
+    def reader(self):
+        """Stream one line per second from a single long-lived nvidia-smi."""
+        while True:
+            try:
+                self.proc = subprocess.Popen(
+                    ["nvidia-smi", f"--query-gpu={QUERY}", "--format=csv,noheader,nounits", "-l", "1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                    creationflags=NO_WINDOW)
+                for line in self.proc.stdout:
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) == 7:
+                        self.latest = parts
+                        self.error = None
+                self.proc.wait()
+            except OSError as e:
+                self.error = str(e)
+            threading.Event().wait(3)
+
+    def refresh(self):
+        cpu_line = self.update_cpu()
+        sys_line = self.update_system()
+        ai_line = self.update_ai()
+        if self.tab == "CPU" and cpu_line:
+            self.compact_label.config(text=cpu_line, fg=FG)
+        elif self.tab == "System" and sys_line:
+            self.compact_label.config(text=sys_line, fg=FG)
+        elif self.tab == "AI" and ai_line:
+            self.compact_label.config(text=ai_line, fg=FG)
+        d = self.latest
+        if d:
+            try:
+                name = d[0].replace("NVIDIA GeForce ", "")
+                draw, limit = float(d[1]), float(d[2])
+                util, temp = float(d[3]), float(d[4])
+                used, total = float(d[5]), float(d[6])
+                self.title.config(text=name)
+                self.gpu_watts = draw
+                self.power.set(f"{draw:.0f} W / {limit:.0f} W", draw / limit, level_color(draw / limit))
+                self.usage.set(f"{util:.0f}%", util / 100, level_color(util / 100))
+                self.temp.set(f"{temp:.0f} °C", temp / 90, level_color(temp, 70, 80))
+                self.vram.set(f"{used / 1024:.1f} / {total / 1024:.0f} GB", used / total,
+                              level_color(used / total, 0.85, 0.95))
+                self.status.config(fg="#43b581")
+                line = f"{draw:.0f} W · {util:.0f}% · {temp:.0f}°C · {used / 1024:.1f} GB"
+                fps_text = self.update_fps()
+                if fps_text:
+                    line = fps_text + " · " + line
+                tps_text = self.update_tps()
+                if tps_text:
+                    line += " · " + tps_text
+                hottest = max(draw / limit, util / 100, (temp - 50) / 30 if temp > 50 else 0)
+                if self.tab == "GPU" or (self.tab == "CPU" and not cpu_line) or (self.tab == "System" and not sys_line) \
+                        or (self.tab == "AI" and not ai_line):
+                    self.compact_label.config(text=line, fg=level_color(hottest) if hottest >= 0.7 else FG)
+                if self.tray:
+                    tip = f"{name}: {line}" + (f"\n{cpu_line}" if cpu_line else "") + (f"\n{sys_line}" if sys_line else "")
+                    self.tray.title = tip[:127]  # Windows tooltip limit
+            except (ValueError, ZeroDivisionError):
+                self.status.config(fg=WARN)
+        elif self.error:  # nvidia-smi missing: no NVIDIA card (or driver). Everything else keeps working.
+            self.show_no_nvidia()
+            tps_text = self.update_tps()
+            if self.tab == "GPU" or (self.tab == "CPU" and not cpu_line) or (self.tab == "System" and not sys_line) \
+                    or (self.tab == "AI" and not ai_line):
+                self.compact_label.config(text="GPU stats need NVIDIA" + (f" · {tps_text}" if tps_text else ""), fg=DIM)
+        self.root.after(1000, self.refresh)
+
+    def show_no_nvidia(self):
+        """GPU tab on AMD / Intel graphics: a clear note instead of empty rows (once)."""
+        if getattr(self, "no_nvidia_shown", False):
+            return
+        self.no_nvidia_shown = True
+        self.title.config(text="No NVIDIA GPU found")
+        self.status.config(fg=DIM)
+        for row in (self.power, self.usage, self.temp, self.vram):
+            row.frame.pack_forget()
+        note = tk.Label(self.gpu_page, bg=BG, fg=DIM, font=(FONT, 9), justify="left", anchor="w",
+                        wraplength=max(150, self.full.winfo_width() - 30),
+                        text="GPU stats currently need an NVIDIA graphics card.\n"
+                             "AMD and Intel support is coming in a future update.\n\n"
+                             "FPS, tokens/s and the other tabs still work.")
+        note.pack(fill="x", padx=12, pady=(6, 0), before=self.tps.frame if self.tps_shown else self.spacer)
+        self.bind_common(note)
+        self.gpu_note = note
+
+    # --- tabs ------------------------------------------------------------
+    def visible_tabs(self):
+        return [t for t in TABS if t != "AI" or self.has_ollama]
+
+    def next_tab(self):
+        tabs = self.visible_tabs()
+        self.set_tab(tabs[(tabs.index(self.tab) + 1) % len(tabs)] if self.tab in tabs else tabs[0])
+
+    def show_ai_tab(self, show):
+        """The AI tab exists only while Ollama is installed."""
+        if show and not self.ai_tab_shown:
+            self.tab_labels["AI"].pack(side="left", padx=(0, 4), after=self.tab_labels["CPU"])
+        elif not show and self.ai_tab_shown:
+            self.tab_labels["AI"].pack_forget()
+            if getattr(self, "tab", None) == "AI":
+                self.set_tab(TABS[0])
+        self.ai_tab_shown = show
+
+    def set_tab(self, name, save=True):
+        self.tab = name
+        for n, lbl in self.tab_labels.items():
+            lbl.config(fg=FG if n == name else DIM, bg=CARD if n == name else BG)
+        for n, page in self.pages.items():
+            if n != name:
+                page.pack_forget()
+        self.pages[name].pack(fill="x")
+        if save:
+            self.cfg["tab"] = name
+            save_config(self.cfg)
+
+    # --- System --------------------------------------------------------------
+    def system_reader(self):
+        """RAM, network, disk and downloads, once a second (no admin needed)."""
+        speed = ram_speed()  # slow-ish query, done once
+        paths = {"disk_r": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+                 "disk_w": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
+                 "disk_idle": r"\PhysicalDisk(_Total)\% Idle Time"}
+        for i, p in enumerate(Pdh.expand(r"\Network Interface(*)\Bytes Received/sec")):
+            if not VIRTUAL_NIC_RE.search(p):
+                paths[f"rx{i}"] = p
+                paths[f"tx{i}"] = p.replace("Bytes Received/sec", "Bytes Sent/sec")
+        try:
+            pdh = Pdh(paths)
+        except OSError:
+            return
+        dl_dir, partial_sizes = downloads_dir(), {}
+        while True:
+            time.sleep(1)
+            v = pdh.read()
+            used, total = ram_usage()
+            data = {"ram_used": used, "ram_total": total, "ram_speed": speed,
+                    "rx": sum(x for k, x in v.items() if k.startswith("rx")),
+                    "tx": sum(x for k, x in v.items() if k.startswith("tx")),
+                    "disk_r": v.get("disk_r"), "disk_w": v.get("disk_w"),
+                    "disk_busy": None if v.get("disk_idle") is None else max(0.0, 100 - min(100.0, v["disk_idle"]))}
+            # Browser downloads in progress: partial files in Downloads that are still growing.
+            active, now = [], time.monotonic()
+            try:
+                entries = [e for e in os.scandir(dl_dir) if e.is_file()
+                           and os.path.splitext(e.name)[1].lower() in PARTIAL_EXTS]
+            except OSError:
+                entries = []
+            seen = set()
+            for e in entries:
+                seen.add(e.path)
+                size = e.stat().st_size
+                prev = partial_sizes.get(e.path)
+                if prev and size > prev[0]:
+                    rate = (size - prev[0]) / max(now - prev[1], 0.001)
+                    partial_sizes[e.path] = (size, now, now, rate)
+                elif prev:
+                    partial_sizes[e.path] = (size, now, prev[2], prev[3])
+                else:
+                    partial_sizes[e.path] = (size, now, 0.0, 0.0)
+                _, _, grew_at, rate = partial_sizes[e.path]
+                if now - grew_at < 10:  # still growing (not paused / abandoned)
+                    name = os.path.splitext(e.name)[0]
+                    active.append((name, rate))
+            for path in list(partial_sizes):
+                if path not in seen:
+                    del partial_sizes[path]
+            if steam_downloading() and data["rx"] > 500_000:
+                active.append(("Steam", data["rx"]))
+            data["downloads"] = active
+            self.sys = data
+
+    def update_system(self):
+        """Refresh System rows; returns a one-line summary for compact mode / tray."""
+        d, parts = self.sys, []
+        cpu_w, gpu_w = self.cpu.get("watts"), self.gpu_watts
+        if cpu_w is not None or gpu_w is not None:
+            wall = ((gpu_w or 0) + (cpu_w or 0) + OTHER_WATTS) / PSU_EFFICIENCY
+            self.sys_power.set(f"≈ {wall:.0f} W", wall / PSU_BAR_MAX, level_color(wall / PSU_BAR_MAX, 0.7, 0.85))
+            parts.append(f"≈{wall:.0f} W")
+        if d.get("ram_total"):
+            used, total = d["ram_used"] / 2**30, d["ram_total"] / 2**30
+            text = f"{used:.1f} / {total:.0f} GB" + (f" · {d['ram_speed']} MT/s" if d.get("ram_speed") else "")
+            self.sys_ram.set(text, used / total, level_color(used / total, 0.8, 0.92))
+            parts.append(f"RAM {used:.0f}/{total:.0f} GB")
+        if "rx" in d:
+            self.net_peak = max(self.net_peak, d["rx"], d["tx"])
+            self.sys_net.set(f"↓ {rate_text(d['rx'])}  ↑ {rate_text(d['tx'])}", d["rx"] / self.net_peak, ACCENT)
+            parts.append(f"↓{rate_text(d['rx'])}")
+        if d.get("disk_r") is not None:
+            self.disk_peak = max(self.disk_peak, d["disk_r"] + d["disk_w"])
+            busy = (d.get("disk_busy") or 0) / 100
+            self.sys_disk.set(f"R {rate_text(d['disk_r'])} · W {rate_text(d['disk_w'])}", busy,
+                              level_color(busy, 0.8, 0.95))
+        dls = d.get("downloads")
+        if dls:
+            name, rate = max(dls, key=lambda x: x[1])
+            name = name if len(name) <= 16 else name[:15] + "…"
+            text = (f"{name} · {rate_text(rate)}" if len(dls) == 1
+                    else f"{len(dls)} active · {rate_text(sum(r for _, r in dls))}")
+            self.sys_dl.set(text, min(1.0, rate / self.net_peak), ACCENT)
+            parts.append(f"⬇ {len(dls)}")
+        elif dls is not None:
+            self.sys_dl.set("none", 0, DIM)
+        return " · ".join(parts)
+
+    # --- CPU ---------------------------------------------------------------
+    def cpu_reader(self):
+        """Usage, clock and package power from Windows counters; temperature from Core Temp / LHM."""
+        try:
+            pdh = Pdh({
+                "util": r"\Processor Information(_Total)\% Processor Utility",
+                "perf": r"\Processor Information(_Total)\% Processor Performance",
+                "base": r"\Processor Information(_Total)\Processor Frequency",
+                "power_mw": r"\Energy Meter(rapl_package0_pkg)\Power",
+            })
+        except OSError:
+            return
+        tick = 0
+        while True:
+            time.sleep(1)
+            v = pdh.read()
+            data = {"util": v.get("util")}
+            if v.get("perf") is not None and v.get("base"):
+                data["mhz"] = v["base"] * v["perf"] / 100
+            if v.get("power_mw") is not None:
+                data["watts"] = v["power_mw"] / 1000
+            if tick % 2 == 0:  # temperature every 2 s
+                self._cpu_temp = coretemp_temp()
+                self._cpu_temp_src = "Core Temp"
+                if self._cpu_temp is None:
+                    self._cpu_temp = lhm_temp()
+                    self._cpu_temp_src = "LibreHardwareMonitor"
+            data["temp"] = getattr(self, "_cpu_temp", None)
+            self.cpu = data
+            tick += 1
+
+    def update_cpu(self):
+        """Refresh CPU rows; returns a one-line summary for compact mode / tray."""
+        d = self.cpu
+        parts = []
+        w = d.get("watts")
+        if w is not None:
+            self.cpu_peak_w = max(self.cpu_peak_w, w)
+            self.cpu_power.set(f"{w:.0f} W", w / self.cpu_peak_w, level_color(w / self.cpu_peak_w, 0.8, 0.95))
+            parts.append(f"{w:.0f} W")
+        else:
+            self.cpu_power.set("not available", 0, DIM)
+        u = d.get("util")
+        if u is not None:
+            self.cpu_usage.set(f"{u:.0f}%", u / 100, level_color(u / 100))
+            parts.append(f"{u:.0f}%")
+        mhz = d.get("mhz")
+        if mhz:
+            self.cpu_clock.set(f"{mhz / 1000:.2f} GHz", mhz / 5000, ACCENT)
+        t = d.get("temp")
+        if t is not None:
+            self.cpu_temp.set(f"{t:.0f} °C", t / 95, level_color(t, 75, 85))
+            parts.append(f"{t:.0f}°C")
+        else:
+            self.cpu_temp.set("needs admin helper (menu)" if not self.admin_features else "waiting for admin helper", 0, DIM)
+        return "CPU " + " · ".join(parts) if parts else ""
+
+    # --- FPS (written by monitor_admin.pyw from Intel PresentMon) --------
+    def update_fps(self):
+        """Show FPS of the program in front if it's drawing frames; returns '144 FPS' or ''."""
+        fps = None
+        try:
+            with open(FPS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if time.time() - data.get("time", 0) < 3:
+                fg = ctypes.wintypes.DWORD()
+                user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(fg))
+                pid = fg.value
+                if pid == os.getpid():  # clicking the widget's tabs shouldn't hide the game's FPS
+                    pid = self.last_game_pid
+                for p in data.get("procs", []):
+                    if p["pid"] == pid and p["fps"] >= 1 and p["app"].lower() not in NON_GAMES:
+                        fps = p["fps"]
+                        self.last_game_pid = pid
+                        break
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if fps is None:
+            if self.fps_shown:
+                self.fps_row.frame.pack_forget()
+                self.fps_shown = False
+            return ""
+        if not self.fps_shown:
+            self.fps_row.frame.pack(fill="x", padx=12, pady=(6, 0),
+                                    before=getattr(self, "gpu_note", None) or self.power.frame)
+            self.fps_shown = True
+        self.fps_row.set(f"{fps:.0f} FPS · {1000 / fps:.1f} ms", fps / FPS_BAR_MAX, ACCENT)
+        return f"{fps:.0f} FPS"
+
+    # --- Ollama tokens/s (read from Ollama's own log) --------------------
+    def ollama_log_reader(self):
+        """Follow server.log; collect finished-reply speeds and live speed readings."""
+        path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Ollama", "server.log")
+        pos, rest, seeding = None, "", True
+        while True:
+            try:
+                size = os.path.getsize(path)
+                if pos is None:
+                    pos = max(0, size - 400_000)  # seed the average from recent history
+                elif size < pos:
+                    pos, rest = 0, ""  # log was rotated (Ollama restarted)
+                if size > pos:
+                    with open(path, "rb") as f:
+                        f.seek(pos)
+                        data = f.read(size - pos)
+                    pos = size
+                    lines = (rest + data.decode("utf-8", "replace")).split("\n")
+                    rest = lines.pop()
+                    for line in lines:
+                        m = PROMPT_RE.search(line)
+                        if m:
+                            self.ai_prompt = (int(m.group(2)), float(m.group(1)))
+                            continue
+                        m = NCTX_RE.search(line)
+                        if m:
+                            self.ai_nctx = int(m.group(1))
+                        m = CTX_USED_RE.search(line)
+                        if m and self.ai_nctx:
+                            self.ai_ctx = (int(m.group(1)), self.ai_nctx)
+                            continue
+                        m = EVAL_RE.search(line)
+                        if m:
+                            ms, tokens = float(m.group(1)), int(m.group(2))
+                            if tokens >= TPS_MIN_TOKENS and ms > 0:
+                                self.tps_hist.append((tokens, ms))
+                            self.tps_live = None  # reply finished
+                            continue
+                        m = LIVE_RE.search(line)
+                        if m and not seeding:
+                            self.tps_live = (float(m.group(1)), time.monotonic())
+                seeding = False
+            except OSError:
+                pos, rest = None, ""
+            time.sleep(1)
+
+    def tps_values(self):
+        """(average, last, live) tok/s; None where not available."""
+        hist = list(self.tps_hist)
+        avg = sum(t for t, _ in hist) / (sum(ms for _, ms in hist) / 1000) if hist else None
+        last = hist[-1][0] / (hist[-1][1] / 1000) if hist else None
+        live = None
+        if self.tps_live and time.monotonic() - self.tps_live[1] < 5:
+            live = self.tps_live[0]
+        return avg, last, live
+
+    def show_tps_row(self, show):
+        if show and not self.tps_shown:
+            self.tps.frame.pack(fill="x", padx=12, pady=(6, 0), before=self.spacer)
+        elif not show and self.tps_shown:
+            self.tps.frame.pack_forget()
+        self.tps_shown = show
+
+    def update_tps(self):
+        """Refresh the tokens/s row; returns a short text for compact mode / tray ('' if none)."""
+        now = time.monotonic()
+        if now - self.ollama_checked > 30:  # notice Ollama being installed or removed
+            self.ollama_checked = now
+            self.has_ollama = ollama_installed()
+            self.show_tps_row(self.has_ollama)
+            self.show_ai_tab(self.has_ollama)
+        if not self.has_ollama:
+            return ""
+        avg, last, live = self.tps_values()
+        if live is not None:
+            self.tps.set(f"⚡ {live:.0f} now" + (f" · {avg:.0f} avg" if avg else ""), live / TPS_BAR_MAX, ACCENT)
+            return f"⚡{live:.0f} tok/s"
+        if avg is not None:
+            self.tps.set(f"{avg:.0f} avg · last {last:.0f}", avg / TPS_BAR_MAX, DIM)
+            return f"{avg:.0f} tok/s"
+        self.tps.set("no replies yet", 0, DIM)
+        return ""
+
+    # --- Local AI tab (Ollama API) ----------------------------------------
+    def ollama_api_reader(self):
+        """Loaded models every 2 s; version and settings now and then (own thread)."""
+        tick = 0
+        while True:
+            if self.has_ollama:
+                try:
+                    self.ai_ps = ollama_get("/api/ps").get("models", [])
+                    if tick % 30 == 0 or not self.ai_version:
+                        self.ai_version = ollama_get("/api/version").get("version", "")
+                except (OSError, ValueError):
+                    self.ai_ps, self.ai_version = None, ""
+                if tick % 15 == 0:
+                    self.ai_env = ollama_settings()
+            tick += 1
+            time.sleep(2)
+
+    def unload_model(self, name):
+        def work():
+            import urllib.request
+            try:
+                req = urllib.request.Request(OLLAMA_URL + "/api/generate", data=json.dumps(
+                    {"model": name, "keep_alive": 0}).encode(), headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=30).read()
+            except OSError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def bind_common(self, w):
+        """Drag + right-click menu, same as every other widget (for widgets created after start-up)."""
+        w.bind("<ButtonPress-1>", self.start_drag)
+        w.bind("<B1-Motion>", self.drag)
+        w.bind("<ButtonRelease-1>", self.end_drag)
+        w.bind("<Button-3>", self.show_menu)
+
+    def make_model_row(self, name):
+        f = tk.Frame(self.ai_models_box, bg=BG)
+        f.pack(fill="x", padx=12, pady=(6, 0))
+        top = tk.Frame(f, bg=BG)
+        top.pack(fill="x")
+        shown = name[:-7] if name.endswith(":latest") else name  # Ollama's default tag adds nothing
+        short = shown if len(shown) <= 20 else shown[:19] + "…"
+        tk.Label(top, text=short, bg=BG, fg=FG, font=(FONT, 9, "bold")).pack(side="left")
+        close = tk.Label(top, text="✕", bg=BG, fg=DIM, font=(FONT, 9), padx=4, cursor="hand2")
+        close.pack(side="right")
+        size = tk.Label(top, text="", bg=BG, fg=FG, font=(FONT, 9))
+        size.pack(side="right")
+        info = tk.Label(f, text="", bg=BG, fg=DIM, font=(FONT, 8), anchor="w")
+        info.pack(fill="x")
+        bar = tk.Canvas(f, height=4, bg=CARD, highlightthickness=0, bd=0)
+        bar.pack(fill="x", pady=(2, 0))
+        fill = bar.create_rectangle(0, 0, 0, 4, fill=ACCENT, width=0)
+        for w in self.all_widgets(f):
+            self.bind_common(w)
+        close.bind("<ButtonRelease-1>", lambda _e, n=name: self.unload_model(n), add="+")
+        close.bind("<Enter>", lambda _e: close.config(fg=HOT, bg=CARD))
+        close.bind("<Leave>", lambda _e: close.config(fg=DIM, bg=BG))
+        self.ai_close_btns.append(close)
+        row = {"frame": f, "size": size, "info": info, "bar": bar, "fill": fill, "close": close, "frac": 0.0}
+        bar.bind("<Configure>", lambda _e, r=row: r["bar"].coords(r["fill"], 0, 0, r["bar"].winfo_width() * r["frac"], 4),
+                 add="+")
+        return row
+
+    def update_ai(self):
+        """Refresh the AI tab; returns a one-line summary for compact mode ('' if nothing to say)."""
+        if not self.has_ollama:
+            return ""
+        models = self.ai_ps
+        running = models is not None
+        self.ai_title.config(text=f"Ollama {self.ai_version}".strip() if running else "Ollama · not running")
+        self.ai_status.config(fg="#43b581" if running else HOT)
+        models = models or []
+        # Model rows: add/remove when the set of loaded models changes, otherwise just update text.
+        names = [m.get("name", "?") for m in models]
+        for gone in [n for n in self.ai_model_rows if n not in names]:
+            row = self.ai_model_rows.pop(gone)
+            self.ai_close_btns.remove(row["close"])
+            row["frame"].destroy()
+        for n in names:
+            if n not in self.ai_model_rows:
+                self.ai_model_rows[n] = self.make_model_row(n)
+        if names:
+            self.ai_none.pack_forget()
+        elif not self.ai_none.winfo_ismapped():
+            self.ai_none.pack(anchor="w", padx=12, pady=(6, 0))
+        ai_vram = 0
+        for m in models:
+            row = self.ai_model_rows[m.get("name", "?")]
+            size, vram = m.get("size", 0) or 0, m.get("size_vram", 0) or 0
+            ai_vram += vram
+            gpu = vram / size if size else 0
+            split = "100% GPU" if gpu >= 0.995 else ("CPU only" if gpu < 0.005 else f"{gpu * 100:.0f}% GPU")
+            row["size"].config(text=f"{short_gb(size)} GB · {split}", fg=FG if gpu >= 0.995 else WARN)
+            ctx = m.get("context_length")
+            bits = [f"{ctx // 1024}k context" if ctx and ctx >= 1024 else "", unloads_in(m.get("expires_at"))]
+            row["info"].config(text=" · ".join(b for b in bits if b))
+            row["frac"] = gpu
+            row["bar"].itemconfig(row["fill"], fill=ACCENT if gpu >= 0.995 else WARN)
+            row["bar"].coords(row["fill"], 0, 0, row["bar"].winfo_width() * gpu, 4)
+        # Speeds (from Ollama's log).
+        avg, last, live = self.tps_values()
+        if live is not None:
+            self.ai_gen.set(f"⚡ {live:.0f} now" + (f" · {avg:.0f} avg" if avg else ""), live / TPS_BAR_MAX, ACCENT)
+        elif avg is not None:
+            self.ai_gen.set(f"{avg:.0f} avg · last {last:.0f}", avg / TPS_BAR_MAX, DIM)
+        else:
+            self.ai_gen.set("no replies yet", 0, DIM)
+        if self.ai_prompt and self.ai_prompt[1] > 0:
+            tokens, ms = self.ai_prompt
+            rate = tokens / (ms / 1000)
+            self.ai_prompt_row.set(f"{rate:,.0f} tok/s · {ms / 1000:.1f} s", rate / PROMPT_BAR_MAX, ACCENT)
+        else:
+            self.ai_prompt_row.set("--", 0, DIM)
+        if self.ai_ctx:
+            used, size = self.ai_ctx
+            frac = used / size if size else 0
+            self.ai_ctx_row.set(f"{used:,} / {size // 1024}k", frac, level_color(frac, 0.75, 0.9))
+        else:
+            self.ai_ctx_row.set("--", 0, DIM)
+        # VRAM split: AI models vs everything else (games, browser, Windows), from nvidia-smi totals.
+        d = self.latest
+        if d:
+            try:
+                used, total = float(d[5]) * 2**20, float(d[6]) * 2**20
+                ai = min(ai_vram, used)
+                self.ai_vram.set(f"{short_gb(ai)} · {short_gb(used - ai)} / {total / 2**30:.0f} GB", ai / total,
+                                 ACCENT, (used - ai) / total)
+            except (ValueError, ZeroDivisionError):
+                pass
+        self.ai_settings.config(text=settings_text(self.ai_env))
+        # Compact summary.
+        if not running:
+            return "AI · Ollama not running"
+        speed = f"⚡{live:.0f} tok/s" if live is not None else (f"{avg:.0f} tok/s" if avg else "")
+        if models:
+            top = max(models, key=lambda m: m.get("size", 0))
+            size, vram = top.get("size", 0) or 0, top.get("size_vram", 0) or 0
+            nm = top.get("name", "?").split(":")[0]
+            nm = nm if len(nm) <= 14 else nm[:13] + "…"
+            gpu = f"{vram / size * 100:.0f}% GPU" if size else ""
+            extra = f" +{len(models) - 1}" if len(models) > 1 else ""
+            return " · ".join(x for x in (f"AI {nm}{extra}", gpu, speed) if x)
+        return " · ".join(x for x in ("AI no model loaded", speed) if x)
+
+    # --- global hotkey ---------------------------------------------------
+    def hotkey_listener(self):
+        """Register Ctrl+Alt+G (hide/show) and Ctrl+Alt+T (switch tab) system-wide (own thread)."""
+        mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+        user32.RegisterHotKey(None, 1, mods, HOTKEY_VK)       # fails quietly if another app owns it
+        user32.RegisterHotKey(None, 2, mods, HOTKEY_TAB_VK)
+        actions = {1: self.toggle_visible, 2: self.next_tab}
+        msg = ctypes.wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY and msg.wParam in actions:
+                self.actions.put(actions[msg.wParam])
+
+    def poll_actions(self):
+        while not self.actions.empty():
+            self.actions.get_nowait()()
+        self.update_passthrough()
+        if self.locked:
+            self.keep_on_screen()
+        self.root.after(100, self.poll_actions)
+
+    def keep_on_screen(self):
+        """Keep the window inside its monitor's work area, e.g. when compact text grows past the right edge."""
+        wa = work_area(self.hwnd())
+        if wa is None:
+            return
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()  # real size, even before first paint
+        last_w, self._last_w = getattr(self, "_last_w", w), w
+        if w != last_w and x + last_w / 2 > (wa.left + wa.right) / 2:
+            x -= w - last_w  # on the right half: grow/shrink leftward so the right-edge gap stays put
+        nx = max(wa.left, min(x, wa.right - w))
+        ny = max(wa.top, min(y, wa.bottom - h))
+        if (nx, ny) != (self.root.winfo_x(), self.root.winfo_y()):
+            self.root.geometry(f"+{nx}+{ny}")
+            self.root.update_idletasks()  # apply now, so the next check reads the new position
+
+    def cursor_over_tabs(self):
+        """True if the mouse is over the clickable controls: the tab strip, or the ☰ in compact mode."""
+        if not self.visible:
+            return False
+        areas = [self.compact_ctrl] if self.compact else [self.titlebar, self.tabbar] + [
+            b for b in self.ai_close_btns if b.winfo_ismapped()]  # model ✕ buttons on the AI tab
+        pt = ctypes.wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        for area in areas:
+            x, y = area.winfo_rootx(), area.winfo_rooty()
+            if x <= pt.x <= x + area.winfo_width() and y <= pt.y <= y + area.winfo_height():
+                return True
+        return False
+
+    def update_passthrough(self):
+        """Click-through everywhere except the tab bar while the mouse is over it (always when hidden)."""
+        want = (not self.visible) or (self.clickthrough and self.locked and not self.cursor_over_tabs())
+        if want == self.passthrough:
+            return
+        h = self.hwnd()
+        style = user32.GetWindowLongW(h, GWL_EXSTYLE)
+        style = (style | WS_EX_LAYERED | WS_EX_TRANSPARENT) if want else (style & ~WS_EX_TRANSPARENT)
+        user32.SetWindowLongW(h, GWL_EXSTYLE, style)
+        self.passthrough = want
+
+    def toggle_visible(self):
+        """Hide = fully see-through, leaving only a 'Ctrl+Alt+G show monitor' line; show = back to normal."""
+        view = self.compact_view if self.compact else self.full
+        if self.visible:
+            view.pack_forget()
+            self.root.configure(bg=HIDDEN_KEY)
+            self.root.attributes("-transparentcolor", HIDDEN_KEY)
+            self.hidden_label.pack()
+        else:
+            self.hidden_label.pack_forget()
+            self.root.attributes("-transparentcolor", "")
+            self.root.configure(bg=BG)
+            view.pack()
+            self.root.attributes("-topmost", self.topmost)
+            self.root.lift()
+        self.visible = not self.visible
+        self.update_passthrough()  # hidden: clicks always pass through the leftover text
+
+    def toggle_compact(self):
+        self.compact = not self.compact
+        if not self.visible:
+            pass  # hidden: the new layout appears when it's shown again
+        elif self.compact:
+            self.full.pack_forget()
+            self.compact_view.pack()
+        else:
+            self.compact_view.pack_forget()
+            self.full.pack()
+        self.cfg["compact"] = self.compact
+        save_config(self.cfg)
+        if self.tray:
+            self.tray.update_menu()
+
+    def hwnd(self):
+        return user32.GetParent(self.root.winfo_id())
+
+    def toggle_clickthrough(self):
+        self.clickthrough = not self.clickthrough
+        self.update_passthrough()  # applies (or removes) click-through right away
+        self.cfg["clickthrough"] = self.clickthrough
+        save_config(self.cfg)
+        if self.tray:
+            self.tray.update_menu()
+
+    def opacity_pct(self):
+        return round(self.cfg.get("alpha", DEFAULT_ALPHA) * 100)
+
+    def clear_vram(self):
+        """Unload every model Ollama has in memory (keep_alive=0). Runs in the background."""
+        def work():
+            import urllib.request
+            base = "http://127.0.0.1:11434"
+            try:
+                with urllib.request.urlopen(base + "/api/ps", timeout=3) as r:
+                    names = [m["name"] for m in json.loads(r.read()).get("models", [])]
+                for name in names:
+                    req = urllib.request.Request(base + "/api/generate", data=json.dumps(
+                        {"model": name, "keep_alive": 0}).encode(), headers={"Content-Type": "application/json"})
+                    urllib.request.urlopen(req, timeout=30).read()
+                msg = f"Unloaded {len(names)} model(s)" if names else "No Ollama models were loaded"
+            except OSError:
+                msg = "Ollama isn't running"
+            if self.tray:
+                try:
+                    self.tray.notify(msg, APP_NAME)
+                except Exception:
+                    pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def toggle_admin_features(self):
+        self.admin_features = not self.admin_features
+        self.cfg["admin_features"] = self.admin_features
+        save_config(self.cfg)
+        if self.admin_features:
+            start_helper()  # the helper stops by itself when this setting is off and the app closes
+        if self.tray:
+            self.tray.update_menu()
+
+    def show_about(self):
+        win = tk.Toplevel(self.root)
+        win.title(f"About {APP_NAME}")
+        win.configure(bg=BG)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        text = (f"{APP_NAME}  v{APP_VERSION}\n\n"
+                "Free system monitor for local AI and gaming.\n"
+                "© 2026 jeff829921 · MIT license (open source)\n\n"
+                "Includes third-party software:\n"
+                "  • Intel PresentMon (MIT license) - FPS\n"
+                "  • LibreHardwareMonitor (MPL-2.0) - CPU temperature\n"
+                "  • pystray (LGPL-3.0), Pillow (HPND), Python (PSF)\n\n"
+                "Full license texts are in the 'licenses' folder.\n"
+                "Not affiliated with NVIDIA, AMD, Intel, Meta or Ollama.")
+        tk.Label(win, text=text, bg=BG, fg=FG, font=(FONT, 10), justify="left", padx=18, pady=14).pack()
+        row = tk.Frame(win, bg=BG)
+        row.pack(pady=(0, 14))
+        if DONATE_URL:
+            tk.Button(row, text="♥ Support this app", command=lambda: os.startfile(DONATE_URL)).pack(side="left", padx=4)
+        lic = os.path.join(BASE_DIR, "licenses")
+        if os.path.isdir(lic):
+            tk.Button(row, text="Open licenses folder", command=lambda: os.startfile(lic)).pack(side="left", padx=4)
+        tk.Button(row, text="Close", command=win.destroy).pack(side="left", padx=4)
+
+    def opacity_action(self, pct):
+        return lambda: self.actions.put(lambda: self.set_opacity(pct))
+
+    def set_opacity(self, pct):
+        self.cfg["alpha"] = pct / 100
+        self.root.attributes("-alpha", pct / 100)
+        save_config(self.cfg)
+        if self.tray:
+            self.tray.update_menu()
+
+    def toggle_startup(self):
+        self.startup = not self.startup
+        set_startup(self.startup)
+        if self.tray:
+            self.tray.update_menu()
+
+    # --- window behaviour ----------------------------------------------
+    def make_lock_btn(self, parent):
+        return tk.Canvas(parent, width=18, height=18, bg=BG, highlightthickness=0, bd=0, cursor="hand2")
+
+    def draw_locks(self):
+        """Padlock: closed and grey when locked, open and blue when the widget can be dragged."""
+        for c in self.lock_btns:
+            c.delete("all")
+            col = DIM if self.locked else ACCENT
+            c.create_rectangle(4, 9, 14, 16, fill=col, outline=col)            # body
+            if self.locked:
+                c.create_arc(6, 2, 12, 12, start=0, extent=180, style="arc", outline=col, width=2)
+                c.create_line(6, 7, 6, 9, fill=col, width=2)
+                c.create_line(12, 7, 12, 9, fill=col, width=2)
+            else:  # shackle raised and open on the right
+                c.create_arc(6, 0, 12, 10, start=0, extent=180, style="arc", outline=col, width=2)
+                c.create_line(6, 5, 6, 9, fill=col, width=2)
+
+    def toggle_lock(self):
+        self.locked = not self.locked
+        self.draw_locks()
+        self.update_passthrough()  # unlocked: the whole widget catches clicks so it can be grabbed
+        self.cfg["locked"] = self.locked
+        save_config(self.cfg)
+        if self.tray:
+            self.tray.update_menu()
+
+    def start_drag(self, e):
+        self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+
+    def drag(self, e):
+        if self.locked:
+            return  # padlock closed: position is fixed (tabs and buttons still work)
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def end_drag(self, _e):
+        if self.locked:
+            return
+        self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
+        save_config(self.cfg)
+
+    def toggle_topmost(self):
+        self.topmost = not self.topmost
+        self.root.attributes("-topmost", self.topmost)
+        self.cfg["topmost"] = self.topmost
+        save_config(self.cfg)
+        if self.tray:
+            self.tray.update_menu()
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        if self.tray:
+            self.tray.stop()
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    GpuWidget().run()

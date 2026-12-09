@@ -1,0 +1,36 @@
+Local AI / System Monitor - third-party software
+===============================================
+
+This app includes the following third-party components, each under its own license
+(full texts are in this folder). They are redistributed unmodified.
+
+Intel PresentMon 2.6.1 (tools\PresentMon\PresentMon.exe)
+  License: MIT  (PresentMon-LICENSE.txt)
+  Source:  https://github.com/GameTechDev/PresentMon
+
+LibreHardwareMonitor 0.9.6 (tools\LibreHardwareMonitor\)
+  License: Mozilla Public License 2.0  (LibreHardwareMonitor-MPL-2.0.txt)
+  Source:  https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+  Only its settings file (LibreHardwareMonitor.config) is preset: start minimized to the tray,
+  and its local data feed limited to this PC (127.0.0.1).
+
+pystray 0.19.5
+  License: GNU LGPL 3.0  (pystray-LGPL-3.0.txt)
+  Source:  https://github.com/moses-palmer/pystray
+  Included as separate, replaceable files inside the app's _internal folder.
+
+Pillow 13.0.0
+  License: MIT-CMU / HPND  (Pillow-LICENSE.txt)
+  Source:  https://github.com/python-pillow/Pillow
+
+Python 3.12
+  License: PSF License  (Python-LICENSE.txt)
+  Source:  https://www.python.org/
+
+PyInstaller bootloader 6.22.3
+  License: GPL 2.0 with the PyInstaller bootloader exception, which allows bundling apps under any license
+  (PyInstaller-COPYING.txt)
+  Source:  https://github.com/pyinstaller/pyinstaller
+
+Trademarks: NVIDIA, GeForce, AMD, Ryzen, Intel, Ollama and Llama are trademarks of their respective
+owners. This app is not affiliated with or endorsed by any of them.
