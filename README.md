@@ -54,13 +54,28 @@ If it's useful to you, tips help fund new features like AMD GPU support: **[ko-f
 
 ## Building from source
 
-1. Python 3.12: `python -m venv .venv` then `.venv\Scripts\pip install pyinstaller pystray pillow`
-2. Put the third-party tools in `tools\` (they ship in the release zip but aren't stored in this repo):
-   - `tools\PresentMon\PresentMon.exe`: the console app from [Intel PresentMon releases](https://github.com/GameTechDev/PresentMon/releases) (2.x)
-   - `tools\LibreHardwareMonitor\`: [LibreHardwareMonitor releases](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases) (0.9.x). Keep the `LibreHardwareMonitor.config` from this repo, which limits its web feed to this PC (127.0.0.1).
-3. `.venv\Scripts\python.exe build.py` creates `dist\LocalAISystemMonitor\` and the release zip.
+Every release is built from this repository by [GitHub Actions](.github/workflows/build.yml) on a clean Windows machine. To build it yourself:
+
+1. Python 3.12: `python -m venv .venv` then `.venv\Scripts\pip install -r requirements-build.txt`
+2. `.venv\Scripts\python.exe fetch_tools.py` downloads the bundled third-party tools into `tools\` and checks their SHA-256 fingerprints: [Intel PresentMon](https://github.com/GameTechDev/PresentMon) 2.6.1 and [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) 0.9.6. The repo's `LibreHardwareMonitor.config` limits LibreHardwareMonitor's web feed to this PC (127.0.0.1).
+3. Optional, for the installer: [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+4. `.venv\Scripts\python.exe build.py` creates `dist\LocalAISystemMonitor\`, the portable zip and (with Inno Setup) the installer.
 
 `src\app.py` is the monitor; `src\helper.py` is the admin helper that runs PresentMon and LibreHardwareMonitor and exits when the app closes.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Only files built from this repository by its GitHub Actions workflow are signed. Bundled third-party programs (PresentMon, LibreHardwareMonitor) keep their publishers' own signatures or none.
+- Committers and reviewers: [StudioUsing](https://github.com/StudioUsing)
+- Approvers: [StudioUsing](https://github.com/StudioUsing)
+
+## Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+Everything it shows is read on your own PC: `nvidia-smi`, Windows performance counters, and the local feeds of Ollama and LibreHardwareMonitor at 127.0.0.1. There is no telemetry, no update check and no account. Links (Ko-fi, GitHub) open in your browser only when you click them.
 
 ## License
 
