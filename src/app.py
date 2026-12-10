@@ -9,7 +9,9 @@ import json
 import os
 import queue
 import re
+import sqlite3
 import time
+import urllib.parse
 import types
 import subprocess
 import sys
@@ -19,7 +21,7 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -134,6 +136,8 @@ PROMPT_BAR_MAX = 3000.0  # prompt-reading bar is full at 3000 tok/s
 OTHER_WATTS = 50.0
 PSU_EFFICIENCY = 0.90
 PSU_BAR_MAX = 850.0
+DOWNLOAD_TURN_SECS = 30
+RATE_EASING = 0.35  # share of each new network/disk reading taken per second (lower = steadier, slower to react)  # with several downloads, how long each one stays on the Downloads row
 PARTIAL_EXTS = {".crdownload", ".part", ".partial", ".opdownload", ".download", ".!qb", ".!ut", ".tmp"}
 VIRTUAL_NIC_RE = re.compile(r"(?i)loopback|isatap|teredo|virtual|vethernet|hyper-v|wan miniport|"
                             r"bluetooth|vmware|virtualbox|tap-|wintun|wireguard|npcap")
@@ -357,8 +361,9 @@ def steam_libraries():
     return libs
 
 
-def steam_download_name():
-    """Name of a game Steam is downloading/updating (any library), '' if unknown, None if none."""
+def steam_downloads():
+    """[(app id, game name or '')] for everything in a Steam library's 'downloading' folder."""
+    found = []
     for lib in steam_libraries():
         apps = os.path.join(lib, "steamapps")
         try:
@@ -366,27 +371,232 @@ def steam_download_name():
         except OSError:
             continue
         for app_id in ids:
+            name = ""
             try:
                 with open(os.path.join(apps, f"appmanifest_{app_id}.acf"), encoding="utf-8", errors="replace") as f:
                     m = re.search(r'"name"\s+"([^"]+)"', f.read())
-                if m:
-                    return m.group(1)
+                name = m.group(1) if m else ""
             except OSError:
                 pass
-        if ids:
-            return ""
-    return None
+            found.append((app_id, name))
+    return found
+
+
+STEAM_START_RE = re.compile(r"^\[([\d\- :]+)\] AppID (\d+) update started : download (\d+)/(\d+)")
+STEAM_STATS_RE = re.compile(r"^\[([\d\- :]+)\] stats: \(Invalid, 0\) : (\d+) Bytes")
+
+
+def log_time(stamp):
+    try:
+        return time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return time.time()
+
+
+class SteamProgress:
+    """Estimates how far a Steam download has got. Steam's content_log.txt records the download size
+    when an update starts and the bytes received every ~5 minutes; live network speed fills the gaps."""
+
+    def __init__(self):
+        self.path, self.pos, self.rest = None, 0, ""
+        self.starts = {}   # app id -> (log time, bytes already downloaded, bytes to download)
+        self.stats = []    # (log time, bytes received in that interval), every app
+        self.anchor, self.extra = None, 0.0
+
+    def _read_log(self):
+        if self.path is None:
+            libs = steam_libraries()
+            self.path = os.path.join(libs[0], "logs", "content_log.txt") if libs else ""
+        try:
+            size = os.path.getsize(self.path)
+            if size < self.pos:  # Steam started a fresh log
+                self.pos, self.rest = 0, ""
+            if size == self.pos:
+                return
+            with open(self.path, "rb") as f:
+                f.seek(self.pos)
+                chunk = f.read()
+        except OSError:
+            return
+        self.pos += len(chunk)
+        lines, _, self.rest = (self.rest + chunk.decode("utf-8", "replace")).rpartition("\n")
+        for line in lines.splitlines():
+            m = STEAM_STATS_RE.match(line)
+            if m:
+                self.stats.append((m.group(1), int(m.group(2))))
+                continue
+            m = STEAM_START_RE.match(line)
+            if m:
+                self.starts[m.group(2)] = (m.group(1), int(m.group(3)), int(m.group(4)))
+
+    def progress(self, app_ids, rx, dt):
+        """(app id, fraction done) for the most recently started of app_ids, or (None, None)."""
+        self._read_log()
+        known = [a for a in app_ids if a in self.starts]
+        if not known:
+            return None, None
+        app = max(known, key=lambda a: self.starts[a][0])
+        started, done, total = self.starts[app]
+        if total <= 0:
+            return app, None
+        after = [s for s in self.stats if s[0] > started]
+        done += sum(b for _, b in after)
+        last = after[-1][0] if after else started
+        if last != self.anchor:  # new log entry: estimate what has arrived since it was written
+            self.anchor = last
+            self.extra = max(0.0, time.time() - log_time(last)) * rx
+        else:
+            self.extra += rx * dt
+        return app, min(0.999, (done + self.extra) / total)
+
+
+BNET_NAMES = {"wow": "World of Warcraft", "wow_classic": "WoW Classic", "wow_classic_era": "WoW Classic Era",
+              "pro": "Overwatch 2", "fenris": "Diablo IV", "d3": "Diablo III", "osi": "Diablo II: Resurrected",
+              "anbs": "Diablo Immortal", "hs_beta": "Hearthstone", "heroes": "Heroes of the Storm",
+              "s1": "StarCraft", "s2": "StarCraft II", "w3": "Warcraft III", "gryphon": "Warcraft Rumble",
+              "viper": "CoD: Black Ops 4", "odin": "CoD: Modern Warfare", "zeus": "CoD: Black Ops Cold War",
+              "fore": "CoD: Vanguard", "auks": "Call of Duty", "rtro": "Blizzard Arcade Collection"}
+BNET_FAMILY = {"wow": "World of Warcraft", "pro": "Overwatch", "diablo3": "Diablo III", "fenris": "Diablo IV",
+               "hs": "Hearthstone", "s2": "StarCraft II", "callofduty": "Call of Duty"}
+
+
+class BattleNetProgress:
+    """Battle.net installs/updates. The Battle.net Agent logs every progress answer it gives the launcher
+    (about twice a second while a game downloads): bytes done / total, and an overall progress value."""
+
+    def __init__(self):
+        self.path, self.pos, self.rest, self.found_at = None, 0, "", 0.0
+        self.uid = None     # game the log lines being read belong to
+        self.info = {}      # uid -> {"current", "total", "progress", "family", "paused"}
+        self.seen = {}      # uid -> (current bytes, when it last grew, bytes/sec)
+
+    def _read_log(self):
+        now = time.monotonic()
+        if now - self.found_at > 30:  # the Agent starts a new log when it restarts or updates itself
+            self.found_at = now
+            root = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Battle.net", "Agent")
+            logs = []
+            try:
+                for d in os.scandir(root):
+                    if d.is_dir() and d.name.startswith("Agent."):
+                        try:
+                            logs += [e.path for e in os.scandir(os.path.join(d.path, "Logs"))
+                                     if e.name.startswith("Agent-") and e.name.endswith(".log")]
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            newest = max(logs, key=os.path.getmtime, default=None) if logs else None
+            if newest != self.path:
+                self.path, self.rest, self.uid = newest, "", None
+                # Skip history: only the last bit of a new log matters.
+                self.pos = max(0, os.path.getsize(newest) - 200_000) if newest else 0
+        if not self.path:
+            return
+        try:
+            size = os.path.getsize(self.path)
+            if size < self.pos:
+                self.pos, self.rest = 0, ""
+            if size == self.pos:
+                return
+            with open(self.path, "rb") as f:
+                f.seek(self.pos)
+                chunk = f.read(2_000_000)
+        except OSError:
+            return
+        self.pos += len(chunk)
+        lines, _, self.rest = (self.rest + chunk.decode("utf-8", "replace")).rpartition("\n")
+        for line in lines.splitlines():
+            if line.startswith("["):  # a new log entry
+                m = re.search(r"Request GET /install/(\S+)", line)
+                self.uid = m.group(1) if m else None
+                continue
+            if self.uid is None:
+                continue
+            m = re.match(r'\s+"(current|total|progress|product_family|paused|download_rate)": "?([^",]+)', line)
+            if m and (m.group(1) != "progress" or line.startswith('  "progress"')):  # top-level progress only
+                self.info.setdefault(self.uid, {})[m.group(1)] = m.group(2)
+
+    def downloads(self):
+        """[(game name, bytes/sec, fraction done or None)] for Battle.net downloads that are moving."""
+        self._read_log()
+        now, active = time.monotonic(), []
+        for uid, d in self.info.items():
+            try:
+                current, total = int(d.get("current", 0)), int(d.get("total", 0))
+                progress = float(d.get("progress", 0))
+            except ValueError:
+                continue
+            # seen[uid] = (recent (time, bytes) samples, when bytes last grew); speed is averaged over ~5 s.
+            samples, grew_at = self.seen.get(uid, (collections.deque(), 0.0))
+            if samples and current < samples[-1][1]:  # a new stage started
+                samples.clear()
+            if samples and current > samples[-1][1]:
+                grew_at = now
+            samples.append((now, current))
+            while len(samples) > 2 and now - samples[0][0] > 5:
+                samples.popleft()
+            self.seen[uid] = (samples, grew_at)
+            span = now - samples[0][0]
+            rate = (current - samples[0][1]) / span if span > 0 else 0.0
+            if d.get("paused") == "true" or now - grew_at > 10:
+                continue
+            name = BNET_NAMES.get(uid) or BNET_FAMILY.get(d.get("product_family", ""), "Battle.net")
+            if progress > 0:  # downloading: overall progress, and Battle.net's own speed figure when it gives one
+                try:
+                    rate = float(d.get("download_rate", 0)) or rate
+                except ValueError:
+                    pass
+                active.append((name, rate, min(0.999, progress)))
+            else:  # still initializing: the bytes are that stage's work, not network traffic (rate None)
+                active.append((name, None, min(0.999, current / total) if total else None))
+        return active
+
+
+def chromium_history_files():
+    """Download-history databases of Chromium browsers (Chrome, Edge, Brave, Vivaldi, Opera), every profile."""
+    local, roaming = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
+    roots = [os.path.join(local, r) for r in (r"Google\Chrome\User Data", r"Microsoft\Edge\User Data",
+                                              r"BraveSoftware\Brave-Browser\User Data", r"Vivaldi\User Data",
+                                              r"Chromium\User Data")]
+    files = [os.path.join(roaming, "Opera Software", "Opera Stable", "History")]
+    for root in roots:
+        try:
+            files += [os.path.join(e.path, "History") for e in os.scandir(root)
+                      if e.is_dir() and (e.name == "Default" or e.name.startswith("Profile "))]
+        except OSError:
+            pass
+    return [f for f in files if os.path.isfile(f)]
+
+
+def browser_downloads():
+    """In-progress browser downloads: {partial file path (normcase): (real file name, total bytes)}.
+    Opened read-only without locking, so the browser is never disturbed."""
+    found = {}
+    for path in chromium_history_files():
+        uri = "file:" + urllib.parse.quote(path.replace("\\", "/"), safe="/:") + "?mode=ro&immutable=1"
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=1)
+            try:
+                rows = con.execute("SELECT current_path, target_path, total_bytes FROM downloads WHERE state = 0").fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        for current, target, total in rows:
+            if current and total and total > 0:
+                found[os.path.normcase(current)] = (os.path.basename(target or current), total)
+    return found
 
 
 def rate_text(bps):
-    """Bytes/second as a short readable speed."""
-    if bps >= 1e9:
-        return f"{bps / 1e9:.1f} GB/s"
-    if bps >= 1e6:
-        return f"{bps / 1e6:.1f} MB/s"
-    if bps >= 1e3:
-        return f"{bps / 1e3:.0f} KB/s"
-    return f"{bps:.0f} B/s"
+    """Bytes/second as a short readable speed, always 3 digits (9.84 / 10.2 / 102) so the text
+    keeps the same width as the number changes instead of jumping around."""
+    for scale, unit in ((1e9, "GB/s"), (1e6, "MB/s"), (1e3, "KB/s")):
+        if bps >= scale * 0.9995:  # 999.6 KB/s rounds to 1000, so show it as 1.00 MB/s
+            v = bps / scale
+            return f"{v:.2f} {unit}" if v < 9.995 else f"{v:.1f} {unit}" if v < 99.95 else f"{v:.0f} {unit}"
+    return f"{max(0.0, bps) / 1e3:.2f} KB/s"
 
 
 def ollama_installed():
@@ -465,7 +675,7 @@ class Row:
     def __init__(self, parent, label):
         self.frame = tk.Frame(parent, bg=BG)
         self.frame.pack(fill="x", padx=12, pady=(6, 0))
-        top = tk.Frame(self.frame, bg=BG)
+        top = self.top = tk.Frame(self.frame, bg=BG)
         top.pack(fill="x")
         tk.Label(top, text=label, bg=BG, fg=DIM, font=(FONT, 9)).pack(side="left")
         self.value = tk.Label(top, text="--", bg=BG, fg=FG, font=(FONT, 10, "bold"))
@@ -477,6 +687,22 @@ class Row:
         self.fraction = self.fraction2 = 0.0
         # Redraw when the bar gets its real width (e.g. switching to a tab that was hidden).
         self.bar.bind("<Configure>", lambda _e: self._draw(), add="+")
+
+    def add_arrow(self, command):
+        """A small › at the right end, for flipping through several items (shown with show_arrow).
+        The click is bound later (App binds it after the window-wide drag handlers, which would replace it)."""
+        self.arrow = tk.Label(self.top, text="›", bg=BG, fg=DIM, font=(FONT, 12, "bold"), cursor="hand2", padx=4)
+        self.arrow.bind("<Enter>", lambda _e: self.arrow.config(fg=FG))
+        self.arrow.bind("<Leave>", lambda _e: self.arrow.config(fg=DIM))
+        self.arrow_command, self.arrow_shown = command, False
+
+    def show_arrow(self, show):
+        if show != self.arrow_shown:
+            self.arrow_shown = show
+            if show:
+                self.arrow.pack(side="right", before=self.value)
+            else:
+                self.arrow.pack_forget()
 
     def set(self, text, fraction, color, fraction2=0.0):
         """fraction2: optional grey segment drawn right after the coloured one."""
@@ -577,7 +803,14 @@ class GpuWidget:
         self.sys_ram = Row(self.sys_page, "RAM")
         self.sys_net = Row(self.sys_page, "Network")
         self.sys_disk = Row(self.sys_page, "Disk read / write")
+        # › flips All drives → C: → D: … ; the choice is remembered.
+        self.sys_disk.add_arrow(self.next_disk)
+        self.disk_choice = self.cfg.get("disk", "All")
         self.sys_dl = Row(self.sys_page, "Downloads")
+        # Several downloads take turns on the row; the arrow (shown only then) skips to the next one.
+        self.sys_dl.add_arrow(self.next_download)
+        self.dl_index, self.dl_shown_at = 0, time.monotonic()
+        self.arrow_rows = [self.sys_disk, self.sys_dl]
         tk.Frame(self.sys_page, bg=BG, height=10).pack()
         self.sys = {}          # filled by system_reader thread
         self.gpu_watts = None  # latest GPU draw, for the total-power estimate
@@ -671,6 +904,8 @@ class GpuWidget:
         for name, lbl in self.tab_labels.items():
             lbl.bind("<ButtonPress-1>", lambda _e, n=name: self.set_tab(n), add="+")
         self.menu_btn.bind("<ButtonRelease-1>", self.open_menu_from_button, add="+")
+        for row in self.arrow_rows:
+            row.arrow.bind("<ButtonRelease-1>", lambda _e, r=row: r.arrow_command(), add="+")
         self.menu_btn.bind("<Enter>", lambda _e: self.menu_btn.config(fg=FG, bg=CARD))
         self.menu_btn.bind("<Leave>", lambda _e: self.menu_btn.config(fg=DIM, bg=BG))
         self.compact_btn.bind("<ButtonRelease-1>", self.open_menu_from_button, add="+")
@@ -908,6 +1143,16 @@ class GpuWidget:
         paths = {"disk_r": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
                  "disk_w": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
                  "disk_idle": r"\PhysicalDisk(_Total)\% Idle Time"}
+        # Per drive letter (C:, D:, …); volumes without a letter and _Total are skipped.
+        drives = []
+        for p in Pdh.expand(r"\LogicalDisk(*)\Disk Read Bytes/sec"):
+            m = re.search(r"\(([A-Za-z]:)\)", p)
+            if m:
+                letter = m.group(1).upper()
+                drives.append(letter)
+                paths[f"dr_{letter}"] = p
+                paths[f"dw_{letter}"] = p.replace("Disk Read Bytes/sec", "Disk Write Bytes/sec")
+                paths[f"di_{letter}"] = p.replace("Disk Read Bytes/sec", "% Idle Time")
         for i, p in enumerate(Pdh.expand(r"\Network Interface(*)\Bytes Received/sec")):
             if not VIRTUAL_NIC_RE.search(p):
                 paths[f"rx{i}"] = p
@@ -917,16 +1162,28 @@ class GpuWidget:
         except OSError:
             return
         dl_dir, partial_sizes = downloads_dir(), {}
+        steam, bnet = SteamProgress(), BattleNetProgress()
+        browser_info, browser_checked, last, held = {}, 0.0, time.monotonic(), {}
+        smooth = {}  # eased counter values: speeds drift over ~3 s instead of jumping every second
         while True:
             time.sleep(1)
-            v = pdh.read()
+            dt, last = time.monotonic() - last, time.monotonic()
+            v = {}
+            for k, x in pdh.read().items():
+                prev = smooth.get(k)
+                v[k] = x if x is None or prev is None else prev + RATE_EASING * (x - prev)
+            smooth = v
             used, total = ram_usage()
             data = {"ram_used": used, "ram_total": total, "ram_speed": speed,
                     "rx": sum(x for k, x in v.items() if k.startswith("rx")),
                     "tx": sum(x for k, x in v.items() if k.startswith("tx")),
                     "disk_r": v.get("disk_r"), "disk_w": v.get("disk_w"),
-                    "disk_busy": None if v.get("disk_idle") is None else max(0.0, 100 - min(100.0, v["disk_idle"]))}
+                    "disk_busy": None if v.get("disk_idle") is None else max(0.0, 100 - min(100.0, v["disk_idle"])),
+                    "drives": {L: (v[f"dr_{L}"], v[f"dw_{L}"],
+                                   None if v.get(f"di_{L}") is None else max(0.0, 100 - min(100.0, v[f"di_{L}"])))
+                               for L in sorted(drives) if v.get(f"dr_{L}") is not None and v.get(f"dw_{L}") is not None}}
             # Browser downloads in progress: partial files in Downloads that are still growing.
+            # active = [(name, bytes/sec, fraction done or None)]
             active, now = [], time.monotonic()
             try:
                 entries = [e for e in os.scandir(dl_dir) if e.is_file()
@@ -947,16 +1204,33 @@ class GpuWidget:
                     partial_sizes[e.path] = (size, now, 0.0, 0.0)
                 _, _, grew_at, rate = partial_sizes[e.path]
                 if now - grew_at < 10:  # still growing (not paused / abandoned)
-                    name = os.path.splitext(e.name)[0]
-                    active.append((name, rate))
+                    key = os.path.normcase(e.path)
+                    # Total size comes from the browser's download history (re-checked every 5 s
+                    # until the browser has written it).
+                    if key not in browser_info and now - browser_checked > 5:
+                        browser_info.update(browser_downloads())
+                        browser_checked = now
+                    name, total = browser_info.get(key, (os.path.splitext(e.name)[0], 0))
+                    active.append((name, rate, min(0.999, size / total) if total else None))
             for path in list(partial_sizes):
                 if path not in seen:
                     del partial_sizes[path]
-            if data["rx"] > 500_000:
-                game = steam_download_name()
-                if game is not None:
-                    active.append((game or "Steam", data["rx"]))
-            data["downloads"] = active
+                    browser_info.pop(os.path.normcase(path), None)
+            active += bnet.downloads()
+            # Steam doesn't report its own speed: credit it with network traffic not used by the others.
+            steam_rx = max(0.0, data["rx"] - sum(r or 0 for _, r, _ in active))
+            games = steam_downloads() if steam_rx > 500_000 else []
+            if games:
+                app, frac = steam.progress([a for a, _ in games], steam_rx, dt)
+                name = dict(games).get(app) or games[0][1] or "Steam"
+                active.append((name, steam_rx, frac))
+            # Keep each download listed for 10 s after it was last seen, so a brief stall doesn't make
+            # it (and the › arrow) blink in and out.
+            for item in active:
+                held[item[0]] = (item, now)
+            for key in [k for k, (_, t) in held.items() if now - t > 10]:
+                del held[key]
+            data["downloads"] = [item for item, _ in held.values()]
             self.sys = data
 
     def update_system(self):
@@ -976,22 +1250,54 @@ class GpuWidget:
             self.net_peak = max(self.net_peak, d["rx"], d["tx"])
             self.sys_net.set(f"↓ {rate_text(d['rx'])}  ↑ {rate_text(d['tx'])}", d["rx"] / self.net_peak, ACCENT)
             parts.append(f"↓{rate_text(d['rx'])}")
-        if d.get("disk_r") is not None:
-            self.disk_peak = max(self.disk_peak, d["disk_r"] + d["disk_w"])
-            busy = (d.get("disk_busy") or 0) / 100
-            self.sys_disk.set(f"R {rate_text(d['disk_r'])} · W {rate_text(d['disk_w'])}", busy,
-                              level_color(busy, 0.8, 0.95))
+        drives = d.get("drives") or {}
+        self.sys_disk.show_arrow(len(drives) > 1)
+        if self.disk_choice in drives:  # one drive picked with ›
+            r, w, busy = drives[self.disk_choice]
+            prefix = f"{self.disk_choice} "
+        else:  # all drives (also if the picked drive has gone, e.g. a USB stick was removed)
+            r, w, busy = d.get("disk_r"), d.get("disk_w"), d.get("disk_busy")
+            prefix = "All " if len(drives) > 1 else ""
+        if r is not None:
+            busy = (busy or 0) / 100
+            self.sys_disk.set(f"{prefix}R {rate_text(r)} · W {rate_text(w)}", busy, level_color(busy, 0.8, 0.95))
         dls = d.get("downloads")
+        self.sys_dl.show_arrow(bool(dls) and len(dls) > 1)
         if dls:
-            name, rate = max(dls, key=lambda x: x[1])
-            name = name if len(name) <= 16 else name[:15] + "…"
-            text = (f"{name} · {rate_text(rate)}" if len(dls) == 1
-                    else f"{len(dls)} active · {rate_text(sum(r for _, r in dls))}")
-            self.sys_dl.set(text, min(1.0, rate / self.net_peak), ACCENT)
-            parts.append(f"⬇ {len(dls)}")
+            # Several at once: each gets DOWNLOAD_TURN_SECS, or click › for the next (sorted by name so the order stays put).
+            dls = sorted(dls, key=lambda x: x[0].lower())
+            if time.monotonic() - self.dl_shown_at >= DOWNLOAD_TURN_SECS:
+                self.dl_index, self.dl_shown_at = self.dl_index + 1, time.monotonic()
+            i = self.dl_index % len(dls)
+            name, rate, frac = dls[i]
+            limit = 14 if frac is not None else 16
+            if len(dls) > 1:
+                limit -= 4  # room for the "1/2 " counter
+            name = name if len(name) <= limit else name[:limit - 1] + "…"
+            pct = f" · {frac * 100:.0f}%" if frac is not None else ""
+            count = f"{i + 1}/{len(dls)} " if len(dls) > 1 else ""
+            text = f"{count}{name}{pct} · {rate_text(rate) if rate is not None else 'setting up'}"
+            parts.append(f"⬇ {frac * 100:.0f}%" if len(dls) == 1 and frac is not None else f"⬇ {len(dls)}")
+            # Bar: how far the shown download has got, or its speed if the size is unknown.
+            bar = frac if frac is not None else min(1.0, (rate or 0) / self.net_peak)
+            self.sys_dl.set(text, bar, ACCENT)
         elif dls is not None:
             self.sys_dl.set("none", 0, DIM)
         return " · ".join(parts)
+
+    def next_disk(self, _event=None):
+        """› on the Disk row: All → C: → D: → … → All. Remembered between runs."""
+        options = ["All"] + list((self.sys.get("drives") or {}).keys())
+        i = options.index(self.disk_choice) if self.disk_choice in options else 0
+        self.disk_choice = options[(i + 1) % len(options)]
+        self.cfg["disk"] = self.disk_choice
+        save_config(self.cfg)
+        self.update_system()
+
+    def next_download(self, _event=None):
+        """› on the Downloads row: show the next download now (and give it a full turn)."""
+        self.dl_index, self.dl_shown_at = self.dl_index + 1, time.monotonic()
+        self.update_system()
 
     # --- CPU ---------------------------------------------------------------
     def cpu_reader(self):
@@ -1350,7 +1656,8 @@ class GpuWidget:
         if not self.visible:
             return False
         areas = [self.compact_ctrl] if self.compact else [self.titlebar, self.tabbar] + [
-            b for b in self.ai_close_btns if b.winfo_ismapped()]  # model ✕ buttons on the AI tab
+            b for b in self.ai_close_btns + [r.arrow for r in self.arrow_rows]
+            if b.winfo_ismapped()]  # model ✕ buttons, › arrows
         pt = ctypes.wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         for area in areas:

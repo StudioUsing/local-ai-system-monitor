@@ -1,8 +1,9 @@
-LOCAL AI / SYSTEM MONITOR  v1.0.2
+LOCAL AI / SYSTEM MONITOR  v1.1.0
 =================================
 
 A small always-on-top monitor for local AI and gaming:
-  System tab  total power estimate, RAM (+ speed), network, disk, active downloads
+  System tab  total power estimate, RAM (+ speed), network, disk (per drive), downloads with % done
+              (Steam, Battle.net, Chrome/Edge/Brave)
   GPU tab     power, usage, temperature, video memory, FPS (game in front), tokens/s (Ollama)
   CPU tab     power, usage, clock, temperature
   AI tab      loaded Ollama models (GPU/CPU split, context, unload), speeds, VRAM split

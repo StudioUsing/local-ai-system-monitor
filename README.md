@@ -26,7 +26,7 @@ Compact mode (one line) and hidden mode (Ctrl+Alt+G):
 
 | Tab | |
 |---|---|
-| **System** | total power estimate, RAM (and speed), network, disk, active downloads |
+| **System** | total power estimate, RAM (and speed), network, disk (per drive), active downloads with % done (Steam, Battle.net, Chrome/Edge/Brave) |
 | **GPU** | power, usage, temperature, video memory, FPS of the game in front, tokens/s |
 | **CPU** | power, usage, clock, temperature |
 | **AI** | loaded Ollama models with GPU/CPU split, context size and unload timer (✕ to unload), generation and prompt speed, context used, VRAM used by AI vs. everything else, your Ollama settings |
