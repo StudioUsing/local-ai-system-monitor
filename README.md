@@ -39,7 +39,10 @@ Compact mode (one line) and hidden mode (Ctrl+Alt+G):
 
 ## Download
 
-Get the latest zip from **[Releases](../../releases)**, unzip it anywhere, and run `LocalAISystemMonitor.exe`.
+Get it from **[Releases](../../releases)**:
+
+- **Installer (recommended):** `LocalAISystemMonitor-x.y.z-Setup.exe` installs to Program Files, adds a Start menu shortcut, and can start with Windows. Uninstall from Settings → Apps.
+- **Portable:** the `.zip`. Unzip it anywhere and run `LocalAISystemMonitor.exe`.
 
 **Requirements:** Windows 10/11 (64-bit). The GPU tab needs an NVIDIA card for now; AMD and Intel support is planned. Ollama is optional (it enables the AI tab).
 

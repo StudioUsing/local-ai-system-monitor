@@ -1,4 +1,4 @@
-LOCAL AI / SYSTEM MONITOR  v1.0.0
+LOCAL AI / SYSTEM MONITOR  v1.0.1
 =================================
 
 A small always-on-top monitor for local AI and gaming:
@@ -14,7 +14,8 @@ Ollama is optional (enables the AI tab, the tokens/s row and "Clear VRAM").
 
 START
 -----
-Unzip this folder anywhere (e.g. Documents) and run LocalAISystemMonitor.exe.
+Installer: run LocalAISystemMonitor-x.y.z-Setup.exe; it adds a Start menu shortcut and can start with Windows.
+Portable zip: unzip this folder anywhere (e.g. Documents) and run LocalAISystemMonitor.exe.
 
 Windows asks once for admin permission: that starts the helper for FPS and CPU temperature.
 Click "No" and everything else still works. You can turn it off in the menu.
@@ -35,7 +36,8 @@ padlock and menu button stay clickable.
 
 UNINSTALL
 ---------
-Turn off "Run at startup" in the menu, close the app, and delete this folder.
+Installer: Settings > Apps > Local AI / System Monitor > Uninstall (removes settings and the startup entry too).
+Portable zip: turn off "Run at startup" in the menu, close the app, and delete this folder.
 Settings are in %LOCALAPPDATA%\LocalAISystemMonitor (safe to delete).
 
 SUPPORT
