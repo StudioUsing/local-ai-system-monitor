@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent
 DIST = ROOT / "dist" / "LocalAISystemMonitor"
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "LocalAISystemMonitor.spec"],
                cwd=ROOT, check=True)

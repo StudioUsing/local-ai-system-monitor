@@ -20,7 +20,7 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -703,10 +703,10 @@ class Row:
         # Redraw when the bar gets its real width (e.g. switching to a tab that was hidden).
         self.bar.bind("<Configure>", lambda _e: self._draw(), add="+")
 
-    def add_arrow(self, command):
-        """A small › at the right end, for flipping through several items (shown with show_arrow).
+    def add_arrow(self, command, symbol="›", size=12):
+        """A small clickable symbol at the right end (shown with show_arrow): › flips through several items.
         The click is bound later (App binds it after the window-wide drag handlers, which would replace it)."""
-        self.arrow = tk.Label(self.top, text="›", bg=BG, fg=DIM, font=(FONT, 12, "bold"), cursor="hand2", padx=4)
+        self.arrow = tk.Label(self.top, text=symbol, bg=BG, fg=DIM, font=(FONT, size, "bold"), cursor="hand2", padx=4)
         self.arrow.bind("<Enter>", lambda _e: self.arrow.config(fg=FG))
         self.arrow.bind("<Leave>", lambda _e: self.arrow.config(fg=DIM))
         self.arrow_command, self.arrow_shown = command, False
@@ -763,7 +763,7 @@ class GpuWidget:
         self.passthrough = False  # True while clicks currently pass through the window
         self.tab_labels = {}
         for name in TABS:
-            lbl = tk.Label(tabbar, text=name, bg=BG, fg=DIM, font=(FONT, 9, "bold"), padx=6, pady=1,
+            lbl = tk.Label(tabbar, text="A.I." if name == "AI" else name, bg=BG, fg=DIM, font=(FONT, 9, "bold"), padx=6, pady=1,
                            cursor="hand2")
             lbl.pack(side="left", padx=(0, 4))
             self.tab_labels[name] = lbl  # click handler is added after the drag bindings (see below)
@@ -850,6 +850,10 @@ class GpuWidget:
         self.ai_prompt_row = Row(self.ai_page, "Reading prompt (last reply)")
         self.ai_ctx_row = Row(self.ai_page, "Context used (last reply)")
         self.ai_vram = Row(self.ai_page, "VRAM  AI · other")
+        # ⏏ at the end: explains Clear VRAM and offers to do it (free the graphics card for a game).
+        self.ai_vram.add_arrow(self.ask_clear_vram, symbol="⏏", size=10)
+        self.ai_vram.show_arrow(True)
+        self.arrow_rows.append(self.ai_vram)
         self.ai_settings = tk.Label(self.ai_page, text="", bg=BG, fg=DIM, font=(FONT, 8), anchor="w")
         self.ai_settings.pack(fill="x", padx=12, pady=(8, 0))
         tk.Frame(self.ai_page, bg=BG, height=10).pack()
@@ -1743,6 +1747,18 @@ class GpuWidget:
 
     def opacity_pct(self):
         return round(self.cfg.get("alpha", DEFAULT_ALPHA) * 100)
+
+    def ask_clear_vram(self):
+        """⏏ on the VRAM row: say what Clear VRAM does, then do it if the user agrees."""
+        from tkinter import messagebox
+        if messagebox.askokcancel(
+                "Clear VRAM",
+                "Free up your graphics card for gaming?\n\n"
+                "Ollama keeps A.I. models loaded in video memory (VRAM) after you use them. "
+                "Clearing unloads them, so games get that memory back and run smoother.\n\n"
+                "Nothing is deleted: a model just loads again (a few seconds) the next time you use it.",
+                icon="question", parent=self.root):
+            self.clear_vram()
 
     def clear_vram(self):
         """Unload every model Ollama has in memory (keep_alive=0). Runs in the background."""

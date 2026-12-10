@@ -1,4 +1,4 @@
-LOCAL AI / SYSTEM MONITOR  v1.1.2
+LOCAL AI / SYSTEM MONITOR  v1.1.3
 =================================
 
 A small always-on-top monitor for local AI and gaming:
@@ -6,12 +6,12 @@ A small always-on-top monitor for local AI and gaming:
               Steam and Battle.net; browser downloads show speed)
   GPU tab     power, usage, temperature, video memory, FPS (game in front), tokens/s (Ollama)
   CPU tab     power, usage, clock, temperature
-  AI tab      loaded Ollama models (GPU/CPU split, context, unload), speeds, VRAM split
+  A.I. tab    loaded Ollama models (GPU/CPU split, context, unload), speeds, VRAM split
 
 Requirements: Windows 10/11 (64-bit).
 GPU tab: NVIDIA graphics card (driver installed). AMD and Intel GPU support is coming soon;
 on other cards the GPU tab shows a note, and FPS and the other tabs still work.
-Ollama is optional (enables the AI tab, the tokens/s row and "Clear VRAM").
+Ollama is optional (enables the A.I. tab, the tokens/s row and "Clear VRAM").
 
 START
 -----

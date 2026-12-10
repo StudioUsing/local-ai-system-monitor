@@ -35,7 +35,7 @@ Compact mode (one line) and hidden mode (Ctrl+Alt+G):
 - **Click-through:** clicks pass through to your game; only the tabs and buttons stay clickable.
 - **Hide** with Ctrl+Alt+G (see-through, one hint line stays). **Switch tabs** with Ctrl+Alt+T.
 - **Padlock** to lock or unlock the position; opacity, always on top, run at startup.
-- **Clear VRAM:** unload every Ollama model in one click.
+- **Clear VRAM:** unload every Ollama model in one click (⏏ on the A.I. tab's VRAM row, or the menu) to free your graphics card for gaming.
 
 ## Download
 
@@ -44,7 +44,7 @@ Get it from **[Releases](../../releases)**:
 - **Installer (recommended):** `LocalAISystemMonitor-x.y.z-Setup.exe` installs to Program Files, adds a Start menu shortcut, and can start with Windows. Uninstall from Settings → Apps.
 - **Portable:** the `.zip`. Unzip it anywhere and run `LocalAISystemMonitor.exe`.
 
-**Requirements:** Windows 10/11 (64-bit). The GPU tab needs an NVIDIA card for now; AMD and Intel support is planned. Ollama is optional (it enables the AI tab).
+**Requirements:** Windows 10/11 (64-bit). The GPU tab needs an NVIDIA card for now; AMD and Intel support is planned. Ollama is optional (it enables the A.I. tab).
 
 Windows asks once for admin permission. That starts a small helper for **FPS** (Intel PresentMon) and **CPU temperature** (LibreHardwareMonitor). Click "No" and everything else still works.
 
