@@ -19,7 +19,7 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -338,15 +338,44 @@ def downloads_dir():
         return os.path.join(os.path.expanduser("~"), "Downloads")
 
 
-def steam_downloading():
-    """True if Steam's main library has something in its 'downloading' folder."""
+def steam_libraries():
+    """Every Steam library folder (main install plus any extra drives in libraryfolders.vdf)."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
-            steam = winreg.QueryValueEx(k, "SteamPath")[0]
-        folder = os.path.join(steam, "steamapps", "downloading")
-        return any(e.is_dir() for e in os.scandir(folder))
+            steam = os.path.normpath(winreg.QueryValueEx(k, "SteamPath")[0])
     except OSError:
-        return False
+        return []
+    libs = [steam]
+    try:
+        with open(os.path.join(steam, "steamapps", "libraryfolders.vdf"), encoding="utf-8", errors="replace") as f:
+            for m in re.finditer(r'"path"\s+"([^"]+)"', f.read()):
+                p = os.path.normpath(m.group(1).replace("\\\\", "\\"))
+                if p.lower() not in (x.lower() for x in libs):
+                    libs.append(p)
+    except OSError:
+        pass
+    return libs
+
+
+def steam_download_name():
+    """Name of a game Steam is downloading/updating (any library), '' if unknown, None if none."""
+    for lib in steam_libraries():
+        apps = os.path.join(lib, "steamapps")
+        try:
+            ids = [e.name for e in os.scandir(os.path.join(apps, "downloading")) if e.is_dir()]
+        except OSError:
+            continue
+        for app_id in ids:
+            try:
+                with open(os.path.join(apps, f"appmanifest_{app_id}.acf"), encoding="utf-8", errors="replace") as f:
+                    m = re.search(r'"name"\s+"([^"]+)"', f.read())
+                if m:
+                    return m.group(1)
+            except OSError:
+                pass
+        if ids:
+            return ""
+    return None
 
 
 def rate_text(bps):
@@ -923,8 +952,10 @@ class GpuWidget:
             for path in list(partial_sizes):
                 if path not in seen:
                     del partial_sizes[path]
-            if steam_downloading() and data["rx"] > 500_000:
-                active.append(("Steam", data["rx"]))
+            if data["rx"] > 500_000:
+                game = steam_download_name()
+                if game is not None:
+                    active.append((game or "Steam", data["rx"]))
             data["downloads"] = active
             self.sys = data
 
