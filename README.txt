@@ -1,4 +1,4 @@
-LOCAL AI / SYSTEM MONITOR  v1.1.3
+LOCAL AI / SYSTEM MONITOR  v1.1.4
 =================================
 
 A small always-on-top monitor for local AI and gaming:

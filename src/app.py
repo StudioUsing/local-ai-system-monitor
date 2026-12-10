@@ -20,7 +20,7 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
