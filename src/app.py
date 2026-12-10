@@ -2,6 +2,7 @@
 
 Drag to move. Right-click (or the tray icon) for options. Ctrl+Alt+G hides, Ctrl+Alt+T switches tabs.
 """
+import calendar
 import collections
 import ctypes
 import ctypes.wintypes
@@ -19,7 +20,7 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -458,19 +459,17 @@ BNET_FAMILY = {"wow": "World of Warcraft", "pro": "Overwatch", "diablo3": "Diabl
                "hs": "Hearthstone", "s2": "StarCraft II", "callofduty": "Call of Duty"}
 
 
-class BattleNetProgress:
-    """Battle.net installs/updates. The Battle.net Agent logs every progress answer it gives the launcher
-    (about twice a second while a game downloads): bytes done / total, and an overall progress value."""
+class LogTail:
+    """Follows the newest Battle.net Agent log whose name starts with `prefix`, returning new whole lines."""
 
-    def __init__(self):
-        self.path, self.pos, self.rest, self.found_at = None, 0, "", 0.0
-        self.uid = None     # game the log lines being read belong to
-        self.info = {}      # uid -> {"current", "total", "progress", "family", "paused"}
-        self.seen = {}      # uid -> (current bytes, when it last grew, bytes/sec)
+    def __init__(self, prefix, backlog):
+        self.prefix, self.backlog = prefix, backlog  # backlog: bytes of history to read from a newly found log
+        self.path, self.pos, self.rest, self.found_at = None, 0, "", -1e9
+        self.changed_at = -1e9  # when the log last grew (monotonic)
 
-    def _read_log(self):
+    def lines(self):
         now = time.monotonic()
-        if now - self.found_at > 30:  # the Agent starts a new log when it restarts or updates itself
+        if now - self.found_at > 30:  # the Agent starts new logs when it restarts or updates itself
             self.found_at = now
             root = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "Battle.net", "Agent")
             logs = []
@@ -479,32 +478,58 @@ class BattleNetProgress:
                     if d.is_dir() and d.name.startswith("Agent."):
                         try:
                             logs += [e.path for e in os.scandir(os.path.join(d.path, "Logs"))
-                                     if e.name.startswith("Agent-") and e.name.endswith(".log")]
+                                     if e.name.startswith(self.prefix) and e.name.endswith(".log")]
                         except OSError:
                             pass
             except OSError:
                 pass
-            newest = max(logs, key=os.path.getmtime, default=None) if logs else None
+            newest = max(logs, key=os.path.getmtime) if logs else None
             if newest != self.path:
-                self.path, self.rest, self.uid = newest, "", None
-                # Skip history: only the last bit of a new log matters.
-                self.pos = max(0, os.path.getsize(newest) - 200_000) if newest else 0
+                self.path, self.rest = newest, ""
+                try:
+                    self.pos = max(0, os.path.getsize(newest) - self.backlog) if newest else 0
+                except OSError:
+                    self.pos = 0
         if not self.path:
-            return
+            return []
         try:
             size = os.path.getsize(self.path)
             if size < self.pos:
                 self.pos, self.rest = 0, ""
             if size == self.pos:
-                return
+                return []
             with open(self.path, "rb") as f:
                 f.seek(self.pos)
                 chunk = f.read(2_000_000)
         except OSError:
-            return
+            return []
         self.pos += len(chunk)
+        self.changed_at = now
         lines, _, self.rest = (self.rest + chunk.decode("utf-8", "replace")).rpartition("\n")
-        for line in lines.splitlines():
+        return lines.splitlines()
+
+
+BNET_UPDATE_RE = re.compile(r"^\[\w (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)[^\]]*\] (\S+) Update Progress - ([\d.]+)")
+
+
+class BattleNetProgress:
+    """Battle.net installs/updates, from two Battle.net Agent logs:
+    - AgentUpdate-*.log: a "<game> Update Progress - 0.2449" line every ~10 s while downloading. Small, so
+      always there; the main source of % done.
+    - Agent-*.log: every progress answer the Agent gives the launcher (~2 a second): exact speed, total size,
+      and progress while "initializing". The Agent stops writing it at 8 MB (until it restarts), so it is
+      only used while it is still growing."""
+
+    def __init__(self):
+        self.agent = LogTail("Agent-", 200_000)
+        self.updates_log = LogTail("AgentUpdate-", 20_000)
+        self.uid = None     # game the Agent-log lines being read belong to
+        self.info = {}      # uid -> {"current", "total", "progress", "product_family", "paused", "download_rate"}
+        self.seen = {}      # uid -> (recent (time, bytes) samples, when bytes last grew)
+        self.updates = {}   # uid -> deque of (log time UTC, progress) from AgentUpdate, last ~2 minutes
+
+    def _read_logs(self):
+        for line in self.agent.lines():
             if line.startswith("["):  # a new log entry
                 m = re.search(r"Request GET /install/(\S+)", line)
                 self.uid = m.group(1) if m else None
@@ -514,18 +539,33 @@ class BattleNetProgress:
             m = re.match(r'\s+"(current|total|progress|product_family|paused|download_rate)": "?([^",]+)', line)
             if m and (m.group(1) != "progress" or line.startswith('  "progress"')):  # top-level progress only
                 self.info.setdefault(self.uid, {})[m.group(1)] = m.group(2)
+        for line in self.updates_log.lines():
+            m = BNET_UPDATE_RE.match(line)
+            if m:
+                t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                hist = self.updates.setdefault(m.group(2), collections.deque())
+                hist.append((t, float(m.group(3))))
+                while len(hist) > 2 and t - hist[0][0] > 120:
+                    hist.popleft()
+
+    def _name(self, uid):
+        if uid == "bna":
+            return "Battle.net update"
+        return BNET_NAMES.get(uid) or BNET_FAMILY.get(self.info.get(uid, {}).get("product_family", ""), "Battle.net")
 
     def downloads(self):
-        """[(game name, bytes/sec, fraction done or None)] for Battle.net downloads that are moving."""
-        self._read_log()
-        now, active = time.monotonic(), []
-        for uid, d in self.info.items():
+        """[(game name, speed, fraction done or None)] for Battle.net downloads that are moving.
+        speed: bytes/sec, None if unknown, or a short label such as "setting up"."""
+        self._read_logs()
+        now, wall, found = time.monotonic(), time.time(), {}
+        agent_live = now - self.agent.changed_at < 10
+        # Main log (only while it is still being written): exact figures, and the "initializing" stage.
+        for uid, d in (self.info.items() if agent_live else ()):
             try:
                 current, total = int(d.get("current", 0)), int(d.get("total", 0))
                 progress = float(d.get("progress", 0))
             except ValueError:
                 continue
-            # seen[uid] = (recent (time, bytes) samples, when bytes last grew); speed is averaged over ~5 s.
             samples, grew_at = self.seen.get(uid, (collections.deque(), 0.0))
             if samples and current < samples[-1][1]:  # a new stage started
                 samples.clear()
@@ -539,16 +579,29 @@ class BattleNetProgress:
             rate = (current - samples[0][1]) / span if span > 0 else 0.0
             if d.get("paused") == "true" or now - grew_at > 10:
                 continue
-            name = BNET_NAMES.get(uid) or BNET_FAMILY.get(d.get("product_family", ""), "Battle.net")
-            if progress > 0:  # downloading: overall progress, and Battle.net's own speed figure when it gives one
+            if progress > 0:  # downloading: overall progress, and Battle.net's own speed figure
                 try:
                     rate = float(d.get("download_rate", 0)) or rate
                 except ValueError:
                     pass
-                active.append((name, rate, min(0.999, progress)))
-            else:  # still initializing: the bytes are that stage's work, not network traffic (rate None)
-                active.append((name, None, min(0.999, current / total) if total else None))
-        return active
+                found[uid] = (self._name(uid), rate, min(0.999, progress))
+            else:  # still initializing: the bytes are that stage's work, not network traffic
+                found[uid] = (self._name(uid), "setting up", min(0.999, current / total) if total else None)
+        # Progress log: works however long the download runs.
+        for uid, hist in self.updates.items():
+            t, progress = hist[-1]
+            if uid in found or progress >= 1.0 or wall - t > 90:  # covered above, finished, or paused/stopped
+                continue
+            rate = None
+            try:
+                total = int(self.info.get(uid, {}).get("total", 0))
+            except ValueError:
+                total = 0
+            span = hist[-1][0] - hist[0][0]
+            if total and span > 0:  # speed from how fast % done climbs
+                rate = max(0.0, (hist[-1][1] - hist[0][1]) * total / span)
+            found[uid] = (self._name(uid), rate, min(0.999, progress))
+        return list(found.values())
 
 
 def rate_text(bps):
@@ -1183,7 +1236,7 @@ class GpuWidget:
                     del partial_sizes[path]
             active += bnet.downloads()
             # Steam doesn't report its own speed: credit it with network traffic not used by the others.
-            steam_rx = max(0.0, data["rx"] - sum(r or 0 for _, r, _ in active))
+            steam_rx = max(0.0, data["rx"] - sum(r for _, r, _ in active if isinstance(r, float)))
             games = steam_downloads() if steam_rx > 500_000 else []
             if games:
                 app, frac = steam.progress([a for a, _ in games], steam_rx, dt)
@@ -1241,10 +1294,12 @@ class GpuWidget:
             name = name if len(name) <= limit else name[:limit - 1] + "…"
             pct = f" · {frac * 100:.0f}%" if frac is not None else ""
             count = f"{i + 1}/{len(dls)} " if len(dls) > 1 else ""
-            text = f"{count}{name}{pct} · {rate_text(rate) if rate is not None else 'setting up'}"
+            # speed: bytes/sec, a label ("setting up"), or None when unknown (then left out)
+            speed = rate if isinstance(rate, str) else rate_text(rate) if rate is not None else ""
+            text = f"{count}{name}{pct}" + (f" · {speed}" if speed else "")
             parts.append(f"⬇ {frac * 100:.0f}%" if len(dls) == 1 and frac is not None else f"⬇ {len(dls)}")
             # Bar: how far the shown download has got, or its speed if the size is unknown.
-            bar = frac if frac is not None else min(1.0, (rate or 0) / self.net_peak)
+            bar = frac if frac is not None else min(1.0, (rate if isinstance(rate, float) else 0) / self.net_peak)
             self.sys_dl.set(text, bar, ACCENT)
         elif dls is not None:
             self.sys_dl.set("none", 0, DIM)
