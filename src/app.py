@@ -9,9 +9,7 @@ import json
 import os
 import queue
 import re
-import sqlite3
 import time
-import urllib.parse
 import types
 import subprocess
 import sys
@@ -21,7 +19,7 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -551,42 +549,6 @@ class BattleNetProgress:
             else:  # still initializing: the bytes are that stage's work, not network traffic (rate None)
                 active.append((name, None, min(0.999, current / total) if total else None))
         return active
-
-
-def chromium_history_files():
-    """Download-history databases of Chromium browsers (Chrome, Edge, Brave, Vivaldi, Opera), every profile."""
-    local, roaming = os.environ.get("LOCALAPPDATA", ""), os.environ.get("APPDATA", "")
-    roots = [os.path.join(local, r) for r in (r"Google\Chrome\User Data", r"Microsoft\Edge\User Data",
-                                              r"BraveSoftware\Brave-Browser\User Data", r"Vivaldi\User Data",
-                                              r"Chromium\User Data")]
-    files = [os.path.join(roaming, "Opera Software", "Opera Stable", "History")]
-    for root in roots:
-        try:
-            files += [os.path.join(e.path, "History") for e in os.scandir(root)
-                      if e.is_dir() and (e.name == "Default" or e.name.startswith("Profile "))]
-        except OSError:
-            pass
-    return [f for f in files if os.path.isfile(f)]
-
-
-def browser_downloads():
-    """In-progress browser downloads: {partial file path (normcase): (real file name, total bytes)}.
-    Opened read-only without locking, so the browser is never disturbed."""
-    found = {}
-    for path in chromium_history_files():
-        uri = "file:" + urllib.parse.quote(path.replace("\\", "/"), safe="/:") + "?mode=ro&immutable=1"
-        try:
-            con = sqlite3.connect(uri, uri=True, timeout=1)
-            try:
-                rows = con.execute("SELECT current_path, target_path, total_bytes FROM downloads WHERE state = 0").fetchall()
-            finally:
-                con.close()
-        except sqlite3.Error:
-            continue
-        for current, target, total in rows:
-            if current and total and total > 0:
-                found[os.path.normcase(current)] = (os.path.basename(target or current), total)
-    return found
 
 
 def rate_text(bps):
@@ -1163,7 +1125,7 @@ class GpuWidget:
             return
         dl_dir, partial_sizes = downloads_dir(), {}
         steam, bnet = SteamProgress(), BattleNetProgress()
-        browser_info, browser_checked, last, held = {}, 0.0, time.monotonic(), {}
+        last, held = time.monotonic(), {}
         smooth = {}  # eased counter values: speeds drift over ~3 s instead of jumping every second
         while True:
             time.sleep(1)
@@ -1193,7 +1155,11 @@ class GpuWidget:
             seen = set()
             for e in entries:
                 seen.add(e.path)
-                size = e.stat().st_size
+                # os.stat, not e.stat(): the size in a folder listing lags while a browser holds the file open.
+                try:
+                    size = os.stat(e.path).st_size
+                except OSError:
+                    continue
                 prev = partial_sizes.get(e.path)
                 if prev and size > prev[0]:
                     rate = (size - prev[0]) / max(now - prev[1], 0.001)
@@ -1204,18 +1170,17 @@ class GpuWidget:
                     partial_sizes[e.path] = (size, now, 0.0, 0.0)
                 _, _, grew_at, rate = partial_sizes[e.path]
                 if now - grew_at < 10:  # still growing (not paused / abandoned)
-                    key = os.path.normcase(e.path)
-                    # Total size comes from the browser's download history (re-checked every 5 s
-                    # until the browser has written it).
-                    if key not in browser_info and now - browser_checked > 5:
-                        browser_info.update(browser_downloads())
-                        browser_checked = now
-                    name, total = browser_info.get(key, (os.path.splitext(e.name)[0], 0))
-                    active.append((name, rate, min(0.999, size / total) if total else None))
+                    # Browsers don't make the total size readable while downloading (Edge only saves its
+                    # download history later), so browser downloads show name and speed, no %.
+                    name = os.path.splitext(e.name)[0]
+                    if re.fullmatch(r"Unconfirmed \d+", name):  # Chromium's placeholder until the real name is known
+                        name = "Browser download"
+                        n = sum(1 for a in active if a[0].startswith("Browser download"))
+                        name += f" {n + 1}" if n else ""
+                    active.append((name, rate, None))
             for path in list(partial_sizes):
                 if path not in seen:
                     del partial_sizes[path]
-                    browser_info.pop(os.path.normcase(path), None)
             active += bnet.downloads()
             # Steam doesn't report its own speed: credit it with network traffic not used by the others.
             steam_rx = max(0.0, data["rx"] - sum(r or 0 for _, r, _ in active))

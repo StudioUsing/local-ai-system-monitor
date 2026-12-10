@@ -26,7 +26,7 @@ Compact mode (one line) and hidden mode (Ctrl+Alt+G):
 
 | Tab | |
 |---|---|
-| **System** | total power estimate, RAM (and speed), network, disk (per drive), active downloads with % done (Steam, Battle.net, Chrome/Edge/Brave) |
+| **System** | total power estimate, RAM (and speed), network, disk (per drive), active downloads (% done for Steam and Battle.net; browsers show speed) |
 | **GPU** | power, usage, temperature, video memory, FPS of the game in front, tokens/s |
 | **CPU** | power, usage, clock, temperature |
 | **AI** | loaded Ollama models with GPU/CPU split, context size and unload timer (✕ to unload), generation and prompt speed, context used, VRAM used by AI vs. everything else, your Ollama settings |
@@ -75,7 +75,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
-Everything it shows is read on your own PC: `nvidia-smi`, Windows performance counters, and the local feeds of Ollama and LibreHardwareMonitor at 127.0.0.1. There is no telemetry, no update check and no account. Links (Ko-fi, GitHub) open in your browser only when you click them.
+Everything it shows is read on your own PC: `nvidia-smi`, Windows performance counters, the local feeds of Ollama and LibreHardwareMonitor at 127.0.0.1, and for the Downloads row the sizes of unfinished downloads in your Downloads folder plus Steam's and Battle.net's own download logs. It never opens your browser's data (history, cookies, passwords). There is no telemetry, no update check and no account. Links (Ko-fi, GitHub) open in your browser only when you click them.
 
 ## License
 
