@@ -21,8 +21,9 @@ import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.5"
+APP_VERSION = "1.1.6"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
+REPO = "StudioUsing/local-ai-system-monitor"   # GitHub repo: "Check for updates" (only when clicked)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", BASE_DIR), APP_ID)  # writable per-user folder
@@ -172,8 +173,8 @@ SHORT_LABELS_BELOW = 0.9  # smaller than this, rows use their short labels so th
 
 
 def text_scale(scale):
-    """Text shrinks at half the rate of the widget, so it stays readable at small sizes."""
-    return scale if scale >= 1 else 1 - (1 - scale) / 2
+    """Text shrinks at a third of the rate of the widget, so it stays readable at small sizes."""
+    return scale if scale >= 1 else 1 - (1 - scale) / 3
 
 # Shared fonts, so the corner grip can resize every label at once (Tk re-lays out widgets using them).
 _FONTS = {}
@@ -189,9 +190,12 @@ def F(size, bold=False):
 
 
 def _size_font(key):
-    size = key[0]
+    size, bold = key
+    # Small regular text (row labels, info lines) is already small at 100%: it never shrinks below that,
+    # only grows. Bold text (values, tabs, title) follows the size.
+    k = max(_font_scale, 1.0) if not bold and size <= 9 else _font_scale
     # 100%: the original point size; otherwise exact pixels, so steps between sizes are smooth.
-    px = size if _font_scale == 1.0 else -max(1, round(size * _font_scale * _px_per_point()))
+    px = size if k == 1.0 else -max(1, round(size * k * _px_per_point()))
     if _FONTS[key].cget("size") != px:
         _FONTS[key].configure(size=px)
 
@@ -958,16 +962,8 @@ class GpuWidget:
                                     padx=6, cursor="hand2")
         self.compact_btn.pack(side="left")
 
-        # Hidden view: everything see-through except one line of outlined text (readable on any background).
-        import tkinter.font as tkfont
-        hint, hfont = "Ctrl+Alt+G  show monitor", tkfont.Font(family=FONT, size=9, weight="bold")
-        w, h = hfont.measure(hint) + 8, hfont.metrics("linespace") + 6
-        self.hidden_label = tk.Canvas(self.root, width=w, height=h, bg=HIDDEN_KEY, highlightthickness=0, bd=0)
-        cx, cy = w // 2, h // 2
-        for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1),
-                       (-2, 0), (2, 0), (0, -2), (0, 2)):
-            self.hidden_label.create_text(cx + dx, cy + dy, text=hint, font=hfont, fill="#000000")
-        self.hidden_label.create_text(cx, cy, text=hint, font=hfont, fill="#f0f0f0")
+        # Hidden view: everything see-through except a small badge saying how to bring the monitor back.
+        self.hidden_label = tk.Canvas(self.root, bg=HIDDEN_KEY, highlightthickness=0, bd=0)
 
         self.topmost = self.cfg.get("topmost", True)
         self.startup = startup_enabled()
@@ -1062,6 +1058,7 @@ class GpuWidget:
         m.add_separator()
         if DONATE_URL:
             m.add_command(label="      ♥ Support this app", command=lambda: os.startfile(DONATE_URL))
+        m.add_command(label="      Check for updates…", command=self.check_updates)
         m.add_command(label=f"      About / licenses  (v{APP_VERSION})", command=self.show_about)
         m.add_separator()
         m.add_command(label="      Close", command=self.close)
@@ -1104,6 +1101,7 @@ class GpuWidget:
                  lambda: do(self.toggle_admin_features)),
             pystray.Menu.SEPARATOR,
             item("♥ Support this app", lambda: os.startfile(DONATE_URL), visible=lambda _i: bool(DONATE_URL)),
+            item("Check for updates…", lambda: do(self.check_updates)),
             item(f"About / licenses  (v{APP_VERSION})", lambda: do(self.show_about)),
             pystray.Menu.SEPARATOR,
             item("Close", lambda: do(self.close)),
@@ -1739,7 +1737,17 @@ class GpuWidget:
             # Unlocked: the user places it, so track its width; otherwise locking would see a stale width
             # and shift the window by the difference.
             self._last_w = self.root.winfo_reqwidth()
+        if not self.resizing:
+            self.fit_width()
         self.root.after(100, self.poll_actions)
+
+    def fit_width(self, grow_only=True):
+        """Every tab gets the width of the widest one, so switching tabs never shifts the window sideways.
+        Grows when a tab's content gets wider; shrinks back only when the size is changed."""
+        need = max([round(self.base_w * self.scale)] + [p.winfo_reqwidth() for p in self.pages.values()])
+        cur = int(self.width_spacer.cget("width"))
+        if need > cur or (not grow_only and need != cur):
+            self.width_spacer.config(width=need)
 
     def keep_on_screen(self):
         """Keep the window inside its monitor's work area, e.g. when compact text grows past the right edge."""
@@ -1783,13 +1791,65 @@ class GpuWidget:
         user32.SetWindowLongW(h, GWL_EXSTYLE, style)
         self.passthrough = want
 
+    def swap_view(self, change):
+        """Run change() (hide/show, compact on/off) and put the window straight into its final spot: on the right
+        half of the screen the right edge stays put, on the left half the left edge. Without this the window
+        first resizes in place and a moment later slides over (keep_on_screen), which looks like a jump."""
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        w, h = self.root.winfo_width(), self.root.winfo_height()
+        wa = work_area(self.hwnd())
+        right_side = wa is not None and x + w / 2 > (wa.left + wa.right) / 2
+        self.root.geometry(f"{w}x{h}+{x}+{y}")  # hold the current size while the contents change
+        change()
+        self.root.update_idletasks()
+        nw, nh = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        nx = x + w - nw if right_side else x
+        self.root.geometry(f"{nw}x{nh}+{nx}+{y}")  # new size and position in one step
+        self.root.update_idletasks()
+        self.root.geometry("")  # back to sizing itself from its contents
+        self.root.geometry(f"+{nx}+{y}")
+        self._last_w = nw
+
     def toggle_visible(self):
+        self.swap_view(self._toggle_visible)
+
+    def draw_hidden_badge(self):
+        """Rounded badge in the widget's colours: logo bars, 'Ctrl+Alt+G' bright, 'show monitor' grey.
+        Drawn when hiding, so it matches the current size. Outside the badge the window is see-through."""
+        c = self.hidden_label
+        c.delete("all")
+        key_font, text_font = F(9, True), F(9)
+        k = text_scale(self.scale) * self.root.winfo_fpixels("1p") * 72 / 96  # icon size follows the text
+        line = key_font.metrics("linespace")
+        h = line + round(8 * k)
+        pad, gap = h // 2, round(6 * k)
+        logo_w = round(12 * k)
+        key_w, text_w = key_font.measure("Ctrl+Alt+G"), text_font.measure("show monitor")
+        w = pad + logo_w + gap + key_w + gap + text_w + pad
+        c.config(width=w, height=h)
+        r = h - 1  # pill: two half-circles joined by a rectangle
+        c.create_oval(0, 0, r, r, fill=BG, outline=CARD)
+        c.create_oval(w - 1 - r, 0, w - 1, r, fill=BG, outline=CARD)
+        c.create_rectangle(h // 2, 0, w - 1 - h // 2, r, fill=BG, outline="")
+        c.create_line(h // 2, 0, w - 1 - h // 2, 0, fill=CARD)
+        c.create_line(h // 2, r, w - 1 - h // 2, r, fill=CARD)
+        x, base = pad, h / 2 + line * 0.32
+        bar_w = logo_w / 4.4
+        for i, bh in enumerate((0.5, 0.85, 0.65, 1.0)):  # the app icon's four bars
+            bx = x + i * bar_w * 1.15
+            c.create_rectangle(bx, base - line * 0.62 * bh, bx + bar_w * 0.8, base, fill=ACCENT, width=0)
+        x += logo_w + gap
+        c.create_text(x, h / 2, text="Ctrl+Alt+G", font=key_font, fill=FG, anchor="w")
+        c.create_text(x + key_w + gap, h / 2, text="show monitor", font=text_font, fill=DIM, anchor="w")
+
+    def _toggle_visible(self):
         """Hide = fully see-through, leaving only a 'Ctrl+Alt+G show monitor' line; show = back to normal."""
         view = self.compact_view if self.compact else self.full
         if self.visible:
             view.pack_forget()
             self.root.configure(bg=HIDDEN_KEY)
             self.root.attributes("-transparentcolor", HIDDEN_KEY)
+            self.draw_hidden_badge()
             self.hidden_label.pack()
         else:
             self.hidden_label.pack_forget()
@@ -1802,6 +1862,9 @@ class GpuWidget:
         self.update_passthrough()  # hidden: clicks always pass through the leftover text
 
     def toggle_compact(self):
+        self.swap_view(self._toggle_compact)
+
+    def _toggle_compact(self):
         self.compact = not self.compact
         if not self.visible:
             pass  # hidden: the new layout appears when it's shown again
@@ -1872,6 +1935,115 @@ class GpuWidget:
             start_helper()  # the helper stops by itself when this setting is off and the app closes
         if self.tray:
             self.tray.update_menu()
+
+    # --- updates (manual: only when the user clicks "Check for updates") -----
+    def check_updates(self):
+        """Ask GitHub for the latest release. Newer: offer to download + install it (installer copy) or open
+        the download page (portable / source copy). Network work runs in a thread; dialogs on the Tk thread."""
+        if getattr(self, "update_busy", False):
+            return
+        self.update_busy = True
+
+        def work():
+            import urllib.request
+            try:
+                req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                             headers={"User-Agent": APP_ID, "Accept": "application/vnd.github+json"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    rel = json.loads(r.read())
+                self.actions.put(lambda: self.update_found(rel))
+            except (OSError, ValueError):
+                self.actions.put(lambda: self.update_failed("Couldn't reach GitHub to check for updates."))
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def version_tuple(v):
+        return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+    def update_found(self, rel):
+        from tkinter import messagebox
+        self.update_busy = False
+        latest = rel.get("tag_name", "").lstrip("v")
+        page = rel.get("html_url") or f"https://github.com/{REPO}/releases/latest"
+        if not latest or self.version_tuple(latest) <= self.version_tuple(APP_VERSION):
+            messagebox.showinfo("Check for updates", f"You have the latest version (v{APP_VERSION}).", parent=self.root)
+            return
+        setup = next((a for a in rel.get("assets", []) if a.get("name", "").endswith("-Setup.exe")), None)
+        installed = FROZEN and os.path.exists(os.path.join(BASE_DIR, "unins000.exe"))
+        if not (installed and setup):  # portable zip or running from source: let the user download it
+            if messagebox.askyesno("Update available",
+                                   f"Version {latest} is available (you have {APP_VERSION}).\n\n"
+                                   "Open the download page?", parent=self.root):
+                os.startfile(page)
+            return
+        if not messagebox.askyesno("Update available",
+                                   f"Version {latest} is available (you have {APP_VERSION}).\n\n"
+                                   "Download and install it now? The monitor closes for a few seconds "
+                                   "and starts again by itself.\n\n"
+                                   "Windows will ask for permission, like the first install.",
+                                   icon="question", parent=self.root):
+            return
+        self.update_busy = True
+        self.notify(f"Downloading version {latest}…")
+        threading.Thread(target=self.download_update, args=(rel, setup, page), daemon=True).start()
+
+    def download_update(self, rel, asset, page):
+        """Download the installer, check its SHA-256 against GitHub's, then run it silently."""
+        import hashlib
+        import urllib.request
+        want = (asset.get("digest") or "").removeprefix("sha256:").lower()
+        if not want:  # older releases: the SHA-256 table in the release notes
+            m = re.search(re.escape(asset["name"]) + r"\W+([0-9a-fA-F]{64})", rel.get("body") or "")
+            want = m.group(1).lower() if m else ""
+        if not want:
+            self.actions.put(lambda: self.update_failed("This release has no checksum to verify the download."))
+            return
+        folder = os.path.join(DATA_DIR, "updates")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, os.path.basename(asset["name"]))
+        try:
+            req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": APP_ID})
+            h = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+                for chunk in iter(lambda: r.read(1 << 20), b""):
+                    h.update(chunk)
+                    f.write(chunk)
+        except OSError:
+            self.actions.put(lambda: self.update_failed("The download didn't finish."))
+            return
+        if h.hexdigest() != want:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self.actions.put(lambda: self.update_failed("The download didn't match its checksum, so it wasn't run."))
+            return
+
+        def run():
+            self.update_busy = False
+            # "open" shows the Windows permission prompt (the installer needs admin); it closes this app itself.
+            r = ctypes.windll.shell32.ShellExecuteW(None, "open", path, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+                                                    None, 1)
+            if r <= 32:  # e.g. the permission prompt was cancelled
+                self.update_failed("The installer didn't start.", ask_page=False)
+        self.actions.put(run)
+
+    def update_failed(self, why, ask_page=True):
+        from tkinter import messagebox
+        self.update_busy = False
+        if ask_page:
+            if messagebox.askyesno("Check for updates", f"{why}\n\nOpen the download page instead?",
+                                   icon="warning", parent=self.root):
+                os.startfile(f"https://github.com/{REPO}/releases/latest")
+        else:
+            messagebox.showwarning("Check for updates", why, parent=self.root)
+
+    def notify(self, msg):
+        if self.tray:
+            try:
+                self.tray.notify(msg, APP_NAME)
+            except Exception:
+                pass
 
     def show_about(self):
         win = tk.Toplevel(self.root)
@@ -2005,6 +2177,8 @@ class GpuWidget:
             self.draw_locks()
             for g in self.grips.values():
                 self.draw_grip(g)
+            self.root.update_idletasks()     # measure every tab at the new size...
+            self.fit_width(grow_only=False)  # ...and use the widest one's width
         if save:
             self.cfg["scale"] = scale
             save_config(self.cfg)

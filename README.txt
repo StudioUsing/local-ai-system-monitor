@@ -1,4 +1,4 @@
-LOCAL AI / SYSTEM MONITOR  v1.1.5
+LOCAL AI / SYSTEM MONITOR  v1.1.6
 =================================
 
 A small always-on-top monitor for local AI and gaming:
@@ -28,7 +28,7 @@ USING IT
   Ctrl+Alt+T   switch tab (System / GPU / CPU / AI)
   Right-click the tabs or the tray icon for:
     Always on top, Run at startup, Compact mode, Click-through, Opacity,
-    Clear VRAM (Ollama), FPS & CPU temperature, About / licenses
+    Clear VRAM (Ollama), FPS & CPU temperature, Check for updates, About / licenses
 
 The monitor starts in the top-right corner. To move it, click the padlock next to the menu
 button (it turns blue), drag the monitor, then click the padlock again to lock it.

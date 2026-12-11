@@ -36,6 +36,7 @@ Compact mode (one line) and hidden mode (Ctrl+Alt+G):
 - **Hide** with Ctrl+Alt+G (see-through, one hint line stays). **Switch tabs** with Ctrl+Alt+T.
 - **Padlock** to lock or unlock the position; opacity, always on top, run at startup.
 - **Resize:** open the padlock and drag either bottom corner to make the whole monitor smaller or bigger (double-click a corner for the default size). It starts at the smallest size.
+- **Check for updates** (menu): tells you if a newer version is out and, for the installed version, downloads it, verifies it and installs it in one click.
 - **Clear VRAM:** unload every Ollama model in one click (⏏ on the A.I. tab's VRAM row, or the menu) to free your graphics card for gaming.
 
 ## Download
@@ -76,7 +77,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
-Everything it shows is read on your own PC: `nvidia-smi`, Windows performance counters, the local feeds of Ollama and LibreHardwareMonitor at 127.0.0.1, and for the Downloads row the sizes of unfinished downloads in your Downloads folder plus Steam's and Battle.net's own download logs. It never opens your browser's data (history, cookies, passwords). There is no telemetry, no update check and no account. Links (Ko-fi, GitHub) open in your browser only when you click them.
+Everything it shows is read on your own PC: `nvidia-smi`, Windows performance counters, the local feeds of Ollama and LibreHardwareMonitor at 127.0.0.1, and for the Downloads row the sizes of unfinished downloads in your Downloads folder plus Steam's and Battle.net's own download logs. It never opens your browser's data (history, cookies, passwords). There is no telemetry and no account, and no automatic update check: **Check for updates** in the menu contacts GitHub only when you click it. Links (Ko-fi, GitHub) open in your browser only when you click them.
 
 ## License
 
