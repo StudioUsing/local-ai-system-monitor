@@ -35,6 +35,7 @@ Compact mode (one line) and hidden mode (Ctrl+Alt+G):
 - **Click-through:** clicks pass through to your game; only the tabs and buttons stay clickable.
 - **Hide** with Ctrl+Alt+G (see-through, one hint line stays). **Switch tabs** with Ctrl+Alt+T.
 - **Padlock** to lock or unlock the position; opacity, always on top, run at startup.
+- **Resize:** open the padlock and drag either bottom corner to make the whole monitor smaller or bigger (double-click a corner for the default size). It starts at the smallest size.
 - **Clear VRAM:** unload every Ollama model in one click (⏏ on the A.I. tab's VRAM row, or the menu) to free your graphics card for gaming.
 
 ## Download

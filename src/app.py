@@ -16,11 +16,12 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 import winreg
 
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
 BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -164,6 +165,46 @@ WARN = "#f0b232"
 HOT = "#f04747"
 FONT = "Segoe UI"
 EDGE_GAP = 30  # first-run gap from the top-right corner of the screen
+SCALE_MIN, SCALE_MAX = 0.6, 2.5  # corner-grip size range
+DEFAULT_SCALE = SCALE_MIN  # new installs start at the smallest size
+DRAG_DEADZONE = 4  # pixels the mouse must move before a press becomes a window drag
+SHORT_LABELS_BELOW = 0.9  # smaller than this, rows use their short labels so the larger text still fits
+
+
+def text_scale(scale):
+    """Text shrinks at half the rate of the widget, so it stays readable at small sizes."""
+    return scale if scale >= 1 else 1 - (1 - scale) / 2
+
+# Shared fonts, so the corner grip can resize every label at once (Tk re-lays out widgets using them).
+_FONTS = {}
+_font_scale = 1.0
+
+
+def F(size, bold=False):
+    key = (size, bold)
+    if key not in _FONTS:
+        _FONTS[key] = tkfont.Font(family=FONT, size=size, weight="bold" if bold else "normal")
+        _size_font(key)
+    return _FONTS[key]
+
+
+def _size_font(key):
+    size = key[0]
+    # 100%: the original point size; otherwise exact pixels, so steps between sizes are smooth.
+    px = size if _font_scale == 1.0 else -max(1, round(size * _font_scale * _px_per_point()))
+    if _FONTS[key].cget("size") != px:
+        _FONTS[key].configure(size=px)
+
+
+def _px_per_point():
+    return tk._default_root.winfo_fpixels("1p") if tk._default_root else 96 / 72
+
+
+def set_font_scale(scale):
+    global _font_scale
+    _font_scale = scale
+    for key in _FONTS:
+        _size_font(key)
 
 QUERY = "name,power.draw,power.limit,utilization.gpu,temperature.gpu,memory.used,memory.total"
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
@@ -687,16 +728,22 @@ def level_color(fraction, warn=0.70, hot=0.90):
 
 
 class Row:
-    def __init__(self, parent, label):
+    bar_h = 4    # bar thickness in pixels (grows with the widget size)
+    all = []     # every Row, so a size change can resize their bars
+
+    def __init__(self, parent, label, short=None):
+        self.full_label, self.short_label = label, short or label
         self.frame = tk.Frame(parent, bg=BG)
         self.frame.pack(fill="x", padx=12, pady=(6, 0))
         top = self.top = tk.Frame(self.frame, bg=BG)
         top.pack(fill="x")
-        tk.Label(top, text=label, bg=BG, fg=DIM, font=(FONT, 9)).pack(side="left")
-        self.value = tk.Label(top, text="--", bg=BG, fg=FG, font=(FONT, 10, "bold"))
+        self.label = tk.Label(top, text=label, bg=BG, fg=DIM, font=F(9))
+        self.label.pack(side="left")
+        self.value = tk.Label(top, text="--", bg=BG, fg=FG, font=F(10, True))
         self.value.pack(side="right")
-        self.bar = tk.Canvas(self.frame, height=4, bg=CARD, highlightthickness=0, bd=0)
+        self.bar = tk.Canvas(self.frame, width=1, height=Row.bar_h, bg=CARD, highlightthickness=0, bd=0)
         self.bar.pack(fill="x", pady=(3, 0))
+        Row.all.append(self)
         self.fill = self.bar.create_rectangle(0, 0, 0, 4, fill=ACCENT, width=0)
         self.fill2 = self.bar.create_rectangle(0, 0, 0, 4, fill=DIM, width=0)
         self.fraction = self.fraction2 = 0.0
@@ -706,7 +753,7 @@ class Row:
     def add_arrow(self, command, symbol="›", size=12):
         """A small clickable symbol at the right end (shown with show_arrow): › flips through several items.
         The click is bound later (App binds it after the window-wide drag handlers, which would replace it)."""
-        self.arrow = tk.Label(self.top, text=symbol, bg=BG, fg=DIM, font=(FONT, size, "bold"), cursor="hand2", padx=4)
+        self.arrow = tk.Label(self.top, text=symbol, bg=BG, fg=DIM, font=F(size, True), cursor="hand2", padx=4)
         self.arrow.bind("<Enter>", lambda _e: self.arrow.config(fg=FG))
         self.arrow.bind("<Leave>", lambda _e: self.arrow.config(fg=DIM))
         self.arrow_command, self.arrow_shown = command, False
@@ -729,8 +776,9 @@ class Row:
 
     def _draw(self):
         w = self.bar.winfo_width()
-        self.bar.coords(self.fill, 0, 0, w * self.fraction, 4)
-        self.bar.coords(self.fill2, w * self.fraction, 0, w * (self.fraction + self.fraction2), 4)
+        h = Row.bar_h
+        self.bar.coords(self.fill, 0, 0, w * self.fraction, h)
+        self.bar.coords(self.fill2, w * self.fraction, 0, w * (self.fraction + self.fraction2), h)
 
 
 class GpuWidget:
@@ -748,48 +796,52 @@ class GpuWidget:
 
         # Full view: tab bar, then the GPU or CPU page.
         self.full = tk.Frame(self.root, bg=BG)
-        tk.Frame(self.full, bg=BG, width=230, height=0).pack()  # fixes widget width
+        # Width at 100%: what the bars' default 10 cm width plus margins always set, so 100% looks as before.
+        self.base_w = round(self.root.winfo_fpixels("10c")) + 24
+        self.width_spacer = tk.Frame(self.full, bg=BG, width=self.base_w, height=0)  # fixes widget width
+        self.width_spacer.pack()
         # Title row: app name, with the padlock and ☰ on the right. Clickable even in click-through mode.
         self.titlebar = tk.Frame(self.full, bg=BG)
         self.titlebar.pack(fill="x", padx=12, pady=(6, 0))
-        logo = tk.Canvas(self.titlebar, width=14, height=12, bg=BG, highlightthickness=0, bd=0)
-        for i, h in enumerate((6, 10, 8, 12)):  # the app icon's four bars (same shape as the tray / .exe icon)
-            logo.create_rectangle(i * 3.5, 12 - h, i * 3.5 + 2.5, 12, fill=ACCENT, width=0)
-        logo.pack(side="left", padx=(0, 5))
-        tk.Label(self.titlebar, text=APP_NAME, bg=BG, fg=DIM, font=(FONT, 8, "bold")).pack(side="left")
+        self.scale = 1.0
+        self.logo = tk.Canvas(self.titlebar, bg=BG, highlightthickness=0, bd=0)
+        self.draw_logo()
+        self.logo.pack(side="left", padx=(0, 5))
+        tk.Label(self.titlebar, text=APP_NAME, bg=BG, fg=DIM, font=F(8, True)).pack(side="left")
         tabbar = tk.Frame(self.full, bg=BG)
         tabbar.pack(fill="x", padx=12, pady=(4, 0))
         self.tabbar = tabbar
         self.passthrough = False  # True while clicks currently pass through the window
         self.tab_labels = {}
         for name in TABS:
-            lbl = tk.Label(tabbar, text="A.I." if name == "AI" else name, bg=BG, fg=DIM, font=(FONT, 9, "bold"), padx=6, pady=1,
+            lbl = tk.Label(tabbar, text="A.I." if name == "AI" else name, bg=BG, fg=DIM, font=F(9, True), padx=6, pady=1,
                            cursor="hand2")
             lbl.pack(side="left", padx=(0, 4))
             self.tab_labels[name] = lbl  # click handler is added after the drag bindings (see below)
         # Settings button and padlock (top right). Inside the tab bar, so they stay clickable in click-through mode.
-        self.menu_btn = tk.Label(self.titlebar, text="☰", bg=BG, fg=DIM, font=(FONT, 11), padx=6, cursor="hand2")
+        self.menu_btn = tk.Label(self.titlebar, text="☰", bg=BG, fg=DIM, font=F(11), padx=6, cursor="hand2")
         self.menu_btn.pack(side="right")
         self.lock_btns = [self.make_lock_btn(self.titlebar)]
         self.lock_btns[0].pack(side="right", padx=(0, 2))
         # Shortcut hints, pinned to the bottom of the full view (pages pack above it).
-        tk.Label(self.full, text="Ctrl+Alt+T  switch tab   ·   Ctrl+Alt+G  hide", bg=BG, fg=DIM,
-                 font=(FONT, 8)).pack(side="bottom", pady=(0, 6))
+        self.hint_label = tk.Label(self.full, text="Ctrl+Alt+T  switch tab   ·   Ctrl+Alt+G  hide", bg=BG, fg=DIM,
+                                   font=F(8))
+        self.hint_label.pack(side="bottom", pady=(0, 6))
 
         # GPU page
         self.gpu_page = tk.Frame(self.full, bg=BG)
         header = tk.Frame(self.gpu_page, bg=BG)
         header.pack(fill="x", padx=12, pady=(6, 0))
-        self.title = tk.Label(header, text="GPU", bg=BG, fg=FG, font=(FONT, 10, "bold"))
+        self.title = tk.Label(header, text="GPU", bg=BG, fg=FG, font=F(10, True))
         self.title.pack(side="left")
-        self.status = tk.Label(header, text="●", bg=BG, fg=DIM, font=(FONT, 8))
+        self.status = tk.Label(header, text="●", bg=BG, fg=DIM, font=F(8))
         self.status.pack(side="right")
         self.power = Row(self.gpu_page, "Power")
         self.usage = Row(self.gpu_page, "GPU usage")
         self.temp = Row(self.gpu_page, "Temperature")
-        self.vram = Row(self.gpu_page, "Video memory")
-        self.tps = Row(self.gpu_page, "Tokens/s (Ollama)")
-        self.fps_row = Row(self.gpu_page, "FPS (game in front)")
+        self.vram = Row(self.gpu_page, "Video memory", "VRAM")
+        self.tps = Row(self.gpu_page, "Tokens/s (Ollama)", "Tokens/s")
+        self.fps_row = Row(self.gpu_page, "FPS (game in front)", "FPS")
         self.fps_row.frame.pack_forget()  # shown only while a game is running in front
         self.fps_shown = False
         self.last_game_pid = None
@@ -800,10 +852,10 @@ class GpuWidget:
         self.cpu_page = tk.Frame(self.full, bg=BG)
         cheader = tk.Frame(self.cpu_page, bg=BG)
         cheader.pack(fill="x", padx=12, pady=(6, 0))
-        tk.Label(cheader, text=cpu_name(), bg=BG, fg=FG, font=(FONT, 10, "bold")).pack(side="left")
+        tk.Label(cheader, text=cpu_name(), bg=BG, fg=FG, font=F(10, True)).pack(side="left")
         self.cpu_power = Row(self.cpu_page, "Power")
         self.cpu_usage = Row(self.cpu_page, "CPU usage")
-        self.cpu_clock = Row(self.cpu_page, "Clock (average)")
+        self.cpu_clock = Row(self.cpu_page, "Clock (average)", "Clock")
         self.cpu_temp = Row(self.cpu_page, "Temperature")
         tk.Frame(self.cpu_page, bg=BG, height=10).pack()
         self.cpu = {}          # filled by cpu_reader thread
@@ -813,11 +865,11 @@ class GpuWidget:
         self.sys_page = tk.Frame(self.full, bg=BG)
         sheader = tk.Frame(self.sys_page, bg=BG)
         sheader.pack(fill="x", padx=12, pady=(6, 0))
-        tk.Label(sheader, text="System", bg=BG, fg=FG, font=(FONT, 10, "bold")).pack(side="left")
-        self.sys_power = Row(self.sys_page, "Total power (estimate, at wall)")
+        tk.Label(sheader, text="System", bg=BG, fg=FG, font=F(10, True)).pack(side="left")
+        self.sys_power = Row(self.sys_page, "Total power (estimate, at wall)", "Total power")
         self.sys_ram = Row(self.sys_page, "RAM")
         self.sys_net = Row(self.sys_page, "Network")
-        self.sys_disk = Row(self.sys_page, "Disk read / write")
+        self.sys_disk = Row(self.sys_page, "Disk read / write", "Disk")
         # › flips All drives → C: → D: … ; the choice is remembered.
         self.sys_disk.add_arrow(self.next_disk)
         self.disk_choice = self.cfg.get("disk", "All")
@@ -836,25 +888,25 @@ class GpuWidget:
         self.ai_page = tk.Frame(self.full, bg=BG)
         aheader = tk.Frame(self.ai_page, bg=BG)
         aheader.pack(fill="x", padx=12, pady=(6, 0))
-        self.ai_title = tk.Label(aheader, text="Ollama", bg=BG, fg=FG, font=(FONT, 10, "bold"))
+        self.ai_title = tk.Label(aheader, text="Ollama", bg=BG, fg=FG, font=F(10, True))
         self.ai_title.pack(side="left")
-        self.ai_status = tk.Label(aheader, text="●", bg=BG, fg=DIM, font=(FONT, 8))
+        self.ai_status = tk.Label(aheader, text="●", bg=BG, fg=DIM, font=F(8))
         self.ai_status.pack(side="right")
         self.ai_models_box = tk.Frame(self.ai_page, bg=BG)
         self.ai_models_box.pack(fill="x")
-        self.ai_none = tk.Label(self.ai_models_box, text="No models loaded", bg=BG, fg=DIM, font=(FONT, 9))
+        self.ai_none = tk.Label(self.ai_models_box, text="No models loaded", bg=BG, fg=DIM, font=F(9))
         self.ai_none.pack(anchor="w", padx=12, pady=(6, 0))
         self.ai_model_rows = {}   # model name -> widgets
         self.ai_close_btns = []   # ✕ buttons; clickable even in click-through mode
-        self.ai_gen = Row(self.ai_page, "Generating (tok/s)")
-        self.ai_prompt_row = Row(self.ai_page, "Reading prompt (last reply)")
-        self.ai_ctx_row = Row(self.ai_page, "Context used (last reply)")
-        self.ai_vram = Row(self.ai_page, "VRAM  AI · other")
+        self.ai_gen = Row(self.ai_page, "Generating (tok/s)", "Generating")
+        self.ai_prompt_row = Row(self.ai_page, "Reading prompt (last reply)", "Prompt")
+        self.ai_ctx_row = Row(self.ai_page, "Context used (last reply)", "Context")
+        self.ai_vram = Row(self.ai_page, "VRAM  AI · other", "VRAM")
         # ⏏ at the end: explains Clear VRAM and offers to do it (free the graphics card for a game).
         self.ai_vram.add_arrow(self.ask_clear_vram, symbol="⏏", size=10)
         self.ai_vram.show_arrow(True)
         self.arrow_rows.append(self.ai_vram)
-        self.ai_settings = tk.Label(self.ai_page, text="", bg=BG, fg=DIM, font=(FONT, 8), anchor="w")
+        self.ai_settings = tk.Label(self.ai_page, text="", bg=BG, fg=DIM, font=F(8), anchor="w")
         self.ai_settings.pack(fill="x", padx=12, pady=(8, 0))
         tk.Frame(self.ai_page, bg=BG, height=10).pack()
         self.ai_ps = None          # /api/ps models list; None = Ollama not running
@@ -878,17 +930,31 @@ class GpuWidget:
             self.tab = TABS[0]
         self.set_tab(self.tab, save=False)
 
+        # Resize grips (both bottom corners, shown only while unlocked): drag to make the whole widget bigger or
+        # smaller, double-click for the default size. The right one keeps the left edge in place, the left one the right edge.
+        self.grips = {}
+        self.grip_places = {}
+        self.resizing = self.reset_done = False
+        for side, cursor, place in (("right", "size_nw_se", dict(relx=1.0, x=-2, anchor="se")),
+                                    ("left", "size_ne_sw", dict(relx=0.0, x=2, anchor="sw"))):
+            g = tk.Canvas(self.full, bg=BG, highlightthickness=0, bd=0, cursor=cursor)
+            g.side, g.col = side, DIM
+            self.grips[side] = g
+            self.draw_grip(g)
+            self.grip_places[side] = dict(rely=1.0, y=-2, **place)
+        self.show_grips()
+
         # Compact view: one line.
         self.compact_view = tk.Frame(self.root, bg=BG)
         self.compact_label = tk.Label(self.compact_view, text="GPU --", bg=BG, fg=FG,
-                                      font=(FONT, 10, "bold"), padx=10, pady=5)
+                                      font=F(10, True), padx=10, pady=5)
         self.compact_label.pack(side="left")
         # Padlock + settings button for compact mode; they stay clickable in click-through mode, like the tabs.
         self.compact_ctrl = tk.Frame(self.compact_view, bg=BG)
         self.compact_ctrl.pack(side="left")
         self.lock_btns.append(self.make_lock_btn(self.compact_ctrl))
         self.lock_btns[1].pack(side="left")
-        self.compact_btn = tk.Label(self.compact_ctrl, text="☰", bg=BG, fg=DIM, font=(FONT, 11),
+        self.compact_btn = tk.Label(self.compact_ctrl, text="☰", bg=BG, fg=DIM, font=F(11),
                                     padx=6, cursor="hand2")
         self.compact_btn.pack(side="left")
 
@@ -925,11 +991,23 @@ class GpuWidget:
         self.menu_btn.bind("<ButtonRelease-1>", self.open_menu_from_button, add="+")
         for row in self.arrow_rows:
             row.arrow.bind("<ButtonRelease-1>", lambda _e, r=row: r.arrow_command(), add="+")
+        # Using a tab or button while unlocked locks the widget again (not the padlock itself or the resize grips).
+        for w in list(self.tab_labels.values()) + [self.menu_btn, self.compact_btn] + [r.arrow for r in self.arrow_rows]:
+            w.bind("<ButtonPress-1>", self.auto_lock, add="+")
         self.menu_btn.bind("<Enter>", lambda _e: self.menu_btn.config(fg=FG, bg=CARD))
         self.menu_btn.bind("<Leave>", lambda _e: self.menu_btn.config(fg=DIM, bg=BG))
         self.compact_btn.bind("<ButtonRelease-1>", self.open_menu_from_button, add="+")
         self.compact_btn.bind("<Enter>", lambda _e: self.compact_btn.config(fg=FG, bg=CARD))
         self.compact_btn.bind("<Leave>", lambda _e: self.compact_btn.config(fg=DIM, bg=BG))
+        # The grips replace the window-drag handlers they got above: dragging one resizes instead of moving.
+        for g in self.grips.values():
+            g.bind("<ButtonPress-1>", lambda e, g=g: self.start_resize(e, g))
+            g.bind("<B1-Motion>", self.do_resize)
+            g.bind("<ButtonRelease-1>", self.end_resize)
+            g.bind("<Double-Button-1>", lambda _e, g=g: self.reset_size(g))
+            g.bind("<Enter>", lambda _e, g=g: self.draw_grip(g, FG))
+            g.bind("<Leave>", lambda _e, g=g: self.draw_grip(g, DIM))
+        self.set_size(self.cfg.get("scale", DEFAULT_SCALE))
         for lb in self.lock_btns:
             lb.bind("<ButtonRelease-1>", lambda _e: self.toggle_lock(), add="+")
             lb.bind("<Enter>", lambda _e, c=lb: c.config(bg=CARD), add="+")
@@ -1116,7 +1194,7 @@ class GpuWidget:
         self.status.config(fg=DIM)
         for row in (self.power, self.usage, self.temp, self.vram):
             row.frame.pack_forget()
-        note = tk.Label(self.gpu_page, bg=BG, fg=DIM, font=(FONT, 9), justify="left", anchor="w",
+        note = tk.Label(self.gpu_page, bg=BG, fg=DIM, font=F(9), justify="left", anchor="w",
                         wraplength=max(150, self.full.winfo_width() - 30),
                         text="GPU stats currently need an NVIDIA graphics card.\n"
                              "AMD and Intel support is coming in a future update.\n\n"
@@ -1537,25 +1615,25 @@ class GpuWidget:
         top.pack(fill="x")
         shown = name[:-7] if name.endswith(":latest") else name  # Ollama's default tag adds nothing
         short = shown if len(shown) <= 20 else shown[:19] + "…"
-        tk.Label(top, text=short, bg=BG, fg=FG, font=(FONT, 9, "bold")).pack(side="left")
-        close = tk.Label(top, text="✕", bg=BG, fg=DIM, font=(FONT, 9), padx=4, cursor="hand2")
+        tk.Label(top, text=short, bg=BG, fg=FG, font=F(9, True)).pack(side="left")
+        close = tk.Label(top, text="✕", bg=BG, fg=DIM, font=F(9), padx=4, cursor="hand2")
         close.pack(side="right")
-        size = tk.Label(top, text="", bg=BG, fg=FG, font=(FONT, 9))
+        size = tk.Label(top, text="", bg=BG, fg=FG, font=F(9))
         size.pack(side="right")
-        info = tk.Label(f, text="", bg=BG, fg=DIM, font=(FONT, 8), anchor="w")
+        info = tk.Label(f, text="", bg=BG, fg=DIM, font=F(8), anchor="w")
         info.pack(fill="x")
-        bar = tk.Canvas(f, height=4, bg=CARD, highlightthickness=0, bd=0)
+        bar = tk.Canvas(f, width=1, height=Row.bar_h, bg=CARD, highlightthickness=0, bd=0)
         bar.pack(fill="x", pady=(2, 0))
         fill = bar.create_rectangle(0, 0, 0, 4, fill=ACCENT, width=0)
         for w in self.all_widgets(f):
             self.bind_common(w)
         close.bind("<ButtonRelease-1>", lambda _e, n=name: self.unload_model(n), add="+")
+        close.bind("<ButtonPress-1>", self.auto_lock, add="+")
         close.bind("<Enter>", lambda _e: close.config(fg=HOT, bg=CARD))
         close.bind("<Leave>", lambda _e: close.config(fg=DIM, bg=BG))
         self.ai_close_btns.append(close)
         row = {"frame": f, "size": size, "info": info, "bar": bar, "fill": fill, "close": close, "frac": 0.0}
-        bar.bind("<Configure>", lambda _e, r=row: r["bar"].coords(r["fill"], 0, 0, r["bar"].winfo_width() * r["frac"], 4),
-                 add="+")
+        bar.bind("<Configure>", lambda _e, r=row: self.draw_model_bar(r), add="+")
         return row
 
     def update_ai(self):
@@ -1593,7 +1671,7 @@ class GpuWidget:
             row["info"].config(text=" · ".join(b for b in bits if b))
             row["frac"] = gpu
             row["bar"].itemconfig(row["fill"], fill=ACCENT if gpu >= 0.995 else WARN)
-            row["bar"].coords(row["fill"], 0, 0, row["bar"].winfo_width() * gpu, 4)
+            self.draw_model_bar(row)
         # Speeds (from Ollama's log).
         avg, last, live = self.tps_values()
         if live is not None:
@@ -1655,8 +1733,12 @@ class GpuWidget:
         while not self.actions.empty():
             self.actions.get_nowait()()
         self.update_passthrough()
-        if self.locked:
+        if self.locked and not self.resizing:
             self.keep_on_screen()
+        elif not self.resizing:
+            # Unlocked: the user places it, so track its width; otherwise locking would see a stale width
+            # and shift the window by the difference.
+            self._last_w = self.root.winfo_reqwidth()
         self.root.after(100, self.poll_actions)
 
     def keep_on_screen(self):
@@ -1680,8 +1762,8 @@ class GpuWidget:
         if not self.visible:
             return False
         areas = [self.compact_ctrl] if self.compact else [self.titlebar, self.tabbar] + [
-            b for b in self.ai_close_btns + [r.arrow for r in self.arrow_rows]
-            if b.winfo_ismapped()]  # model ✕ buttons, › arrows
+            b for b in self.ai_close_btns + [r.arrow for r in self.arrow_rows] + list(self.grips.values())
+            if b.winfo_ismapped()]  # model ✕ buttons, › arrows, resize grip
         pt = ctypes.wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         for area in areas:
@@ -1806,7 +1888,7 @@ class GpuWidget:
                 "  • pystray (LGPL-3.0), Pillow (HPND), Python (PSF)\n\n"
                 "Full license texts are in the 'licenses' folder.\n"
                 "Not affiliated with NVIDIA, AMD, Intel, Meta or Ollama.")
-        tk.Label(win, text=text, bg=BG, fg=FG, font=(FONT, 10), justify="left", padx=18, pady=14).pack()
+        tk.Label(win, text=text, bg=BG, fg=FG, font=F(10), justify="left", padx=18, pady=14).pack()
         row = tk.Frame(win, bg=BG)
         row.pack(pady=(0, 14))
         if DONATE_URL:
@@ -1838,8 +1920,10 @@ class GpuWidget:
 
     def draw_locks(self):
         """Padlock: closed and grey when locked, open and blue when the widget can be dragged."""
+        k = text_scale(getattr(self, "scale", 1.0))
         for c in self.lock_btns:
             c.delete("all")
+            c.config(width=round(18 * k), height=round(18 * k))
             col = DIM if self.locked else ACCENT
             c.create_rectangle(4, 9, 14, 16, fill=col, outline=col)            # body
             if self.locked:
@@ -1849,22 +1933,191 @@ class GpuWidget:
             else:  # shackle raised and open on the right
                 c.create_arc(6, 0, 12, 10, start=0, extent=180, style="arc", outline=col, width=2)
                 c.create_line(6, 5, 6, 9, fill=col, width=2)
+            if k != 1.0:
+                c.scale("all", 0, 0, k, k)
+
+    def auto_lock(self, _e=None):
+        if not self.locked:
+            self.toggle_lock()
 
     def toggle_lock(self):
         self.locked = not self.locked
         self.draw_locks()
+        self.show_grips()
         self.update_passthrough()  # unlocked: the whole widget catches clicks so it can be grabbed
         self.cfg["locked"] = self.locked
         save_config(self.cfg)
         if self.tray:
             self.tray.update_menu()
 
+    # --- size (corner grips) ----------------------------------------------
+    def draw_logo(self):
+        """The app icon's four bars (same shape as the tray / .exe icon), at the current size."""
+        k = text_scale(self.scale)
+        self.logo.config(width=round(14 * k), height=round(12 * k))
+        self.logo.delete("all")
+        for i, h in enumerate((6, 10, 8, 12)):
+            self.logo.create_rectangle(i * 3.5 * k, (12 - h) * k, (i * 3.5 + 2.5) * k, 12 * k, fill=ACCENT, width=0)
+
+    def draw_grip(self, g, col=None):
+        """Classic size grip: six small dots in a triangle pointing at its corner (sized for DPI and widget size)."""
+        g.col = col or g.col
+        k = self.root.winfo_fpixels("1i") / 96 * text_scale(self.scale)
+        n = round(11 * k)
+        g.config(width=n, height=n)
+        g.delete("all")
+        for x, y in ((8, 2), (5, 5), (8, 5), (2, 8), (5, 8), (8, 8)):
+            if g.side == "left":
+                x = 10 - x  # mirrored: points at the bottom-left corner
+            g.create_rectangle(round(x * k), round(y * k), round((x + 2) * k), round((y + 2) * k), fill=g.col, width=0)
+
+    def draw_model_bar(self, row):
+        row["bar"].coords(row["fill"], 0, 0, row["bar"].winfo_width() * row["frac"], Row.bar_h)
+
+    def set_size(self, scale, save=False):
+        """Scale text, bars, width and icons together. 1.0 = original size."""
+        try:
+            scale = float(scale)
+        except (TypeError, ValueError):
+            scale = 1.0
+        scale = round(max(SCALE_MIN, min(SCALE_MAX, scale)), 3)
+        old, self.scale = self.scale, scale
+        if scale != old:
+            set_font_scale(text_scale(scale))
+            self.width_spacer.config(width=round(self.base_w * scale))
+            small = scale < SHORT_LABELS_BELOW
+            for r in Row.all:
+                r.label.config(text=r.short_label if small else r.full_label)
+            self.hint_label.config(text="Ctrl+Alt+T tab · Ctrl+Alt+G hide" if small
+                                   else "Ctrl+Alt+T  switch tab   ·   Ctrl+Alt+G  hide")
+            bar_h = max(3, round(4 * text_scale(scale)))
+            if bar_h != Row.bar_h:
+                Row.bar_h = bar_h
+                for r in Row.all:
+                    r.bar.config(height=bar_h)
+                for row in self.ai_model_rows.values():
+                    row["bar"].config(height=bar_h)
+            for r in Row.all:
+                r._draw()
+            for row in self.ai_model_rows.values():
+                self.draw_model_bar(row)
+            self.draw_logo()
+            self.draw_locks()
+            for g in self.grips.values():
+                self.draw_grip(g)
+        if save:
+            self.cfg["scale"] = scale
+            save_config(self.cfg)
+
+    def show_grips(self):
+        """Resize grips appear only while the padlock is open."""
+        for side, g in self.grips.items():
+            if self.locked and not self.resizing:
+                g.place_forget()
+            else:
+                g.place(**self.grip_places[side])
+                tk.Misc.lift(g)  # Canvas.lift raises drawn items; this raises the widget itself
+
+    def start_resize(self, e, grip):
+        # Locked while dragging (padlock shows it); the previous state comes back when the mouse is let go.
+        self.resizing = True
+        self.reset_done = False
+        self.was_unlocked = not self.locked
+        if self.was_unlocked:
+            self.locked = True
+            self.draw_locks()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        w, h = self.root.winfo_width(), self.root.winfo_height()
+        # Where the mouse sits relative to the grabbed corner, so the corner keeps that offset from the mouse.
+        corner_x = x + w if grip.side == "right" else x
+        self._resize = (grip.side, e.x_root - corner_x, e.y_root - (y + h), x, x + w, y)
+        self._resize_mouse, self._resize_job = None, None
+        # Fixed size while dragging: each step then sets size and position in one go (no wobble at the far edge).
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def do_resize(self, e):
+        """Mouse moved: remember where, and redraw at most ~60 times a second with the latest position
+        (re-laying out every pixel of movement makes the widget fall behind the mouse)."""
+        if not self.resizing or self.reset_done:
+            return
+        self._resize_mouse = (e.x_root, e.y_root)
+        if self._resize_job is None:
+            self._resize_job = self.root.after(16, self.apply_resize)
+
+    def apply_resize(self):
+        """Pick the size whose dragged corner lands nearest the mouse. Width and height don't grow at the same
+        rate (text shrinks slower than the widget), so this is worked out from the real size, not a fixed shape."""
+        self._resize_job = None
+        if not self.resizing or self.reset_done or self._resize_mouse is None:
+            return
+        side, off_x, off_y, left, right, top = self._resize
+        mx, my = self._resize_mouse
+        cx, cy = mx - off_x, my - off_y  # where the corner should go
+        want_w = cx - left if side == "right" else right - cx
+        want_h = cy - top
+        s0 = self.scale
+        w0, h0 = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        t0 = text_scale(s0)
+        content = w0 > self.base_w * s0 + 1  # a long row is setting the width, not the size
+        best, best_d = s0, None
+        steps = int((SCALE_MAX - SCALE_MIN) / 0.002)
+        for i in range(steps + 1):
+            sc = SCALE_MIN + i * 0.002
+            t = text_scale(sc) / t0
+            w = max(self.base_w * sc, w0 * t) if content else self.base_w * sc
+            d = (w - want_w) ** 2 + (h0 * t - want_h) ** 2
+            if best_d is None or d < best_d:
+                best, best_d = sc, d
+        if round(self.base_w * best) == round(self.base_w * s0):
+            return  # under a pixel: nothing to redraw
+        self.set_size(best)
+        self.root.update_idletasks()  # work out the new natural size (the window itself stays put for now)
+        w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        self._last_w = w  # so keep_on_screen doesn't shift it afterwards
+        self.root.geometry(f"{w}x{h}+{left if side == 'right' else right - w}+{top}")  # size + position at once
+
+    def end_resize(self, _e):
+        if not self.resizing:
+            return
+        if self._resize_job is not None:  # catch up with the last mouse position
+            self.root.after_cancel(self._resize_job)
+            self.apply_resize()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        self.root.geometry("")  # back to sizing itself from its contents (tabs, compact mode, ...)
+        self.root.geometry(f"+{x}+{y}")
+        self.resizing = False
+        self.set_size(self.scale, save=True)
+        self._last_w = self.root.winfo_reqwidth()
+        if self.was_unlocked:  # back to how the padlock was before
+            self.locked = False
+            self.draw_locks()
+        self.show_grips()
+
+    def reset_size(self, grip):
+        """Double-click a grip: back to the default size, keeping the same edge in place as dragging it does.
+        (Runs during the second click's press; its release then restores the padlock as usual.)"""
+        self.reset_done = True  # ignore mouse movement until that release
+        left, top = self.root.winfo_x(), self.root.winfo_y()
+        right = left + self.root.winfo_width()
+        self.set_size(DEFAULT_SCALE, save=True)
+        self.root.update_idletasks()
+        self._last_w = w = self.root.winfo_reqwidth()
+        h = self.root.winfo_reqheight()
+        self.root.geometry(f"{w}x{h}+{right - w if grip.side == 'left' else left}+{top}")
+
     def start_drag(self, e):
         self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+        self._press_at, self._dragging = (e.x_root, e.y_root), False
 
     def drag(self, e):
         if self.locked:
             return  # padlock closed: position is fixed (tabs and buttons still work)
+        if not getattr(self, "_dragging", True):
+            # Dead zone: a click (e.g. on the padlock) with a pixel or two of hand movement shouldn't nudge it.
+            px, py = self._press_at
+            if abs(e.x_root - px) <= DRAG_DEADZONE and abs(e.y_root - py) <= DRAG_DEADZONE:
+                return
+            self._dragging = True
         self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
 
     def end_drag(self, _e):

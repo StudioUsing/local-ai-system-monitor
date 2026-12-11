@@ -1,4 +1,4 @@
-LOCAL AI / SYSTEM MONITOR  v1.1.4
+LOCAL AI / SYSTEM MONITOR  v1.1.5
 =================================
 
 A small always-on-top monitor for local AI and gaming:
@@ -32,6 +32,8 @@ USING IT
 
 The monitor starts in the top-right corner. To move it, click the padlock next to the menu
 button (it turns blue), drag the monitor, then click the padlock again to lock it.
+To resize it, open the padlock and drag either bottom corner (double-click a corner for the
+default size). It starts at the smallest size.
 Click-through is on by default: clicks pass through to your game, and only the tabs,
 padlock and menu button stay clickable.
 
