@@ -46,13 +46,13 @@ Get it from **[Releases](../../releases)**:
 - **Installer (recommended):** `LocalAISystemMonitor-x.y.z-Setup.exe` installs to Program Files, adds a Start menu shortcut, and can start with Windows. Uninstall from Settings → Apps.
 - **Portable:** the `.zip`. Unzip it anywhere and run `LocalAISystemMonitor.exe`.
 
-**Requirements:** Windows 10/11 (64-bit). The GPU tab needs an NVIDIA card for now; AMD and Intel support is planned. Ollama is optional (it enables the A.I. tab).
+**Requirements:** Windows 10/11 (64-bit). The GPU tab works with NVIDIA cards, and with AMD and Intel graphics as a **beta**: usage and video memory come from Windows itself, temperature and power need the admin helper, and a row is left out if the card doesn't report it. So far the beta has been tested on one AMD GPU (Steam Deck); [reports](../../issues) from other cards are welcome. Ollama is optional (it enables the A.I. tab).
 
-Windows asks once for admin permission. That starts a small helper for **FPS** (Intel PresentMon) and **CPU temperature** (LibreHardwareMonitor). Click "No" and everything else still works.
+Windows asks once for admin permission. That starts a small helper for **FPS** (Intel PresentMon) and **CPU temperature** (LibreHardwareMonitor; also GPU temperature and power on AMD and Intel). Click "No" and everything else still works.
 
 ## Support
 
-If it's useful to you, tips help fund new features like AMD GPU support: **[ko-fi.com/jeff829921](https://ko-fi.com/jeff829921)** ☕
+If it's useful to you, tips help fund new features: **[ko-fi.com/jeff829921](https://ko-fi.com/jeff829921)** ☕
 
 ## Building from source
 

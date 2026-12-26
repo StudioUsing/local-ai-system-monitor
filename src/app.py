@@ -19,9 +19,11 @@ import tkinter as tk
 import tkinter.font as tkfont
 import winreg
 
+from gpu_any import NVIDIA, AnyGpu
+
 APP_NAME = "Local AI / System Monitor"
 APP_ID = "LocalAISystemMonitor"
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.1.7"
 DONATE_URL = "https://ko-fi.com/jeff829921"  # menu item / About button only appear when set
 REPO = "StudioUsing/local-ai-system-monitor"   # GitHub repo: "Check for updates" (only when clicked)
 FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
@@ -1018,6 +1020,7 @@ class GpuWidget:
             self.keep_on_screen()
 
         self.latest = None
+        self.any_gpu = None  # AMD / Intel readings (AnyGpu.read), when there is no nvidia-smi
         self.error = None
         self.proc = None
         self.actions = queue.Queue()  # work handed to the Tk thread by other threads
@@ -1130,9 +1133,27 @@ class GpuWidget:
                         self.latest = parts
                         self.error = None
                 self.proc.wait()
+                if not self.latest:  # NVIDIA's driver is installed but reads no card (e.g. swapped for an AMD one)
+                    self.any_gpu_reader(skip_nvidia=True)
             except OSError as e:
                 self.error = str(e)
+                self.any_gpu_reader()  # returns only if Windows lists no other GPU
             threading.Event().wait(3)
+
+    def any_gpu_reader(self, skip_nvidia=False):
+        """AMD / Intel graphics (no nvidia-smi): once a second from Windows' own counters."""
+        gpu = AnyGpu()
+        while True:
+            threading.Event().wait(1)
+            try:
+                g = gpu.read()
+            except (OSError, ValueError):
+                g = None
+            if g and skip_nvidia and g["vendor"] == NVIDIA:  # its driver is still starting: try nvidia-smi again
+                g = None
+            self.any_gpu = g
+            if not g:
+                return
 
     def refresh(self):
         cpu_line = self.update_cpu()
@@ -1175,27 +1196,75 @@ class GpuWidget:
                     self.tray.title = tip[:127]  # Windows tooltip limit
             except (ValueError, ZeroDivisionError):
                 self.status.config(fg=WARN)
-        elif self.error:  # nvidia-smi missing: no NVIDIA card (or driver). Everything else keeps working.
+        elif self.any_gpu:
+            self.update_any_gpu(self.any_gpu, cpu_line, sys_line, ai_line)
+        elif self.error and self.any_gpu_tried():  # nvidia-smi missing: no NVIDIA card (or driver). Everything else keeps working.
             self.show_no_nvidia()
             tps_text = self.update_tps()
             if self.tab == "GPU" or (self.tab == "CPU" and not cpu_line) or (self.tab == "System" and not sys_line) \
                     or (self.tab == "AI" and not ai_line):
-                self.compact_label.config(text="GPU stats need NVIDIA" + (f" · {tps_text}" if tps_text else ""), fg=DIM)
+                self.compact_label.config(text="No GPU stats" + (f" · {tps_text}" if tps_text else ""), fg=DIM)
         self.root.after(1000, self.refresh)
 
+    def any_gpu_tried(self):
+        """False for the first seconds without nvidia-smi, while the other way of reading is starting."""
+        self.no_gpu_ticks = getattr(self, "no_gpu_ticks", 0) + 1
+        return self.no_gpu_ticks > 5
+
+    def update_any_gpu(self, g, cpu_line, sys_line, ai_line):
+        """GPU tab on AMD / Intel graphics. Rows the card gives no reading for are left out."""
+        if getattr(self, "no_nvidia_shown", False):  # the "no GPU" note was up (driver was restarting)
+            self.no_nvidia_shown = False
+            self.gpu_note.destroy()
+            self.gpu_note = None
+            self.any_rows = None
+        temp = g["temp"] if g["temp"] is not None else g["chip_temp"]
+        rows = tuple(row for row, shown in ((self.power, g["watts"] is not None), (self.usage, True),
+                                            (self.temp, temp is not None), (self.vram, True)) if shown)
+        if rows != getattr(self, "any_rows", None):
+            self.any_rows = rows
+            for row in (self.power, self.usage, self.temp, self.vram):
+                row.frame.pack_forget()
+            for row in rows:
+                row.frame.pack(fill="x", padx=12, pady=(6, 0),
+                               before=self.tps.frame if self.tps_shown else self.spacer)
+        self.title.config(text=g["name"])
+        self.status.config(fg="#43b581")
+        util, used, total = g["util"], g["used"], g["total"] or 1
+        parts = [f"{util:.0f}%"]
+        self.usage.set(f"{util:.0f}%", util / 100, level_color(util / 100))
+        self.gpu_watts = g["watts"]
+        if g["watts"] is not None:
+            self.gpu_peak_w = max(getattr(self, "gpu_peak_w", 100.0), g["watts"])
+            self.power.set(f"{g['watts']:.0f} W", g["watts"] / self.gpu_peak_w, ACCENT)
+            parts.insert(0, f"{g['watts']:.0f} W")
+        if temp is not None:
+            shared = " (whole chip)" if g["temp"] is None else ""
+            self.temp.set(f"{temp:.0f} °C{shared}", temp / 90, level_color(temp, 75, 88))
+            parts.append(f"{temp:.0f}°C")
+        self.vram.set(f"{used / 2**30:.1f} / {total / 2**30:.0f} GB", used / total,
+                      level_color(used / total, 0.85, 0.95))
+        parts.append(f"{used / 2**30:.1f} GB")
+        fps_text, tps_text = self.update_fps(), self.update_tps()
+        line = " · ".join(x for x in (fps_text, *parts, tps_text) if x)
+        if self.tab == "GPU" or (self.tab == "CPU" and not cpu_line) or (self.tab == "System" and not sys_line) \
+                or (self.tab == "AI" and not ai_line):
+            self.compact_label.config(text=line, fg=level_color(util / 100) if util >= 70 else FG)
+        if self.tray:
+            self.tray.title = "\n".join(x for x in (f"{g['name']}: {line}", cpu_line, sys_line) if x)[:127]
+
     def show_no_nvidia(self):
-        """GPU tab on AMD / Intel graphics: a clear note instead of empty rows (once)."""
+        """GPU tab when no graphics card can be read: a clear note instead of empty rows (once)."""
         if getattr(self, "no_nvidia_shown", False):
             return
         self.no_nvidia_shown = True
-        self.title.config(text="No NVIDIA GPU found")
+        self.title.config(text="No GPU found")
         self.status.config(fg=DIM)
         for row in (self.power, self.usage, self.temp, self.vram):
             row.frame.pack_forget()
         note = tk.Label(self.gpu_page, bg=BG, fg=DIM, font=F(9), justify="left", anchor="w",
                         wraplength=max(150, self.full.winfo_width() - 30),
-                        text="GPU stats currently need an NVIDIA graphics card.\n"
-                             "AMD and Intel support is coming in a future update.\n\n"
+                        text="Windows doesn't list a graphics card that can be read.\n\n"
                              "FPS, tokens/s and the other tabs still work.")
         note.pack(fill="x", padx=12, pady=(6, 0), before=self.tps.frame if self.tps_shown else self.spacer)
         self.bind_common(note)
@@ -1483,7 +1552,8 @@ class GpuWidget:
             return ""
         if not self.fps_shown:
             self.fps_row.frame.pack(fill="x", padx=12, pady=(6, 0),
-                                    before=getattr(self, "gpu_note", None) or self.power.frame)
+                                    before=getattr(self, "gpu_note", None) or
+                                    (self.usage.frame if self.any_gpu else self.power.frame))
             self.fps_shown = True
         self.fps_row.set(f"{fps:.0f} FPS · {1000 / fps:.1f} ms", fps / FPS_BAR_MAX, ACCENT)
         return f"{fps:.0f} FPS"
@@ -1700,6 +1770,11 @@ class GpuWidget:
                                  ACCENT, (used - ai) / total)
             except (ValueError, ZeroDivisionError):
                 pass
+        elif self.any_gpu and self.any_gpu["total"]:
+            used, total = self.any_gpu["used"], self.any_gpu["total"]
+            ai = min(ai_vram, used)
+            self.ai_vram.set(f"{short_gb(ai)} · {short_gb(used - ai)} / {total / 2**30:.0f} GB", ai / total,
+                             ACCENT, (used - ai) / total)
         self.ai_settings.config(text=settings_text(self.ai_env))
         # Compact summary.
         if not running:
@@ -2056,7 +2131,7 @@ class GpuWidget:
                 "© 2026 jeff829921 · MIT license (open source)\n\n"
                 "Includes third-party software:\n"
                 "  • Intel PresentMon (MIT license) - FPS\n"
-                "  • LibreHardwareMonitor (MPL-2.0) - CPU temperature\n"
+                "  • LibreHardwareMonitor (MPL-2.0) - CPU temperature, AMD / Intel GPU temperature\n"
                 "  • pystray (LGPL-3.0), Pillow (HPND), Python (PSF)\n\n"
                 "Full license texts are in the 'licenses' folder.\n"
                 "Not affiliated with NVIDIA, AMD, Intel, Meta or Ollama.")

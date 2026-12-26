@@ -1,4 +1,4 @@
-LOCAL AI / SYSTEM MONITOR  v1.1.6
+LOCAL AI / SYSTEM MONITOR  v1.1.7
 =================================
 
 A small always-on-top monitor for local AI and gaming:
@@ -9,8 +9,8 @@ A small always-on-top monitor for local AI and gaming:
   A.I. tab    loaded Ollama models (GPU/CPU split, context, unload), speeds, VRAM split
 
 Requirements: Windows 10/11 (64-bit).
-GPU tab: NVIDIA graphics card (driver installed). AMD and Intel GPU support is coming soon;
-on other cards the GPU tab shows a note, and FPS and the other tabs still work.
+GPU tab: NVIDIA, or AMD / Intel (beta) with the driver installed. On AMD and Intel, temperature
+and power need the admin helper, and a row is left out if the card doesn't report it.
 Ollama is optional (enables the A.I. tab, the tokens/s row and "Clear VRAM").
 
 START
@@ -18,7 +18,8 @@ START
 Installer: run LocalAISystemMonitor-x.y.z-Setup.exe; it adds a Start menu shortcut and can start with Windows.
 Portable zip: unzip this folder anywhere (e.g. Documents) and run LocalAISystemMonitor.exe.
 
-Windows asks once for admin permission: that starts the helper for FPS and CPU temperature.
+Windows asks once for admin permission: that starts the helper for FPS and CPU temperature
+(and GPU temperature / power on AMD and Intel).
 Click "No" and everything else still works. You can turn it off in the menu.
 The first time, LibreHardwareMonitor may offer to install its PawnIO driver (needed for CPU temperature).
 
@@ -46,7 +47,7 @@ Settings are in %LOCALAPPDATA%\LocalAISystemMonitor (safe to delete).
 SUPPORT
 -------
 Local AI / System Monitor is free, with no ads and no tracking.
-If it's useful to you, tips help fund new features (like AMD GPU support):
+If it's useful to you, tips help fund new features:
   https://ko-fi.com/jeff829921
 
 LICENSE
